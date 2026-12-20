@@ -1,0 +1,16 @@
+[Unit]
+Description=hyprdwell screen-time recorder for Hyprland
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=exec
+# Packaged installs put the binary in /usr/bin. For `cargo install`, override with
+#   systemctl --user edit hyprdwelld.service
+# and set ExecStart=%h/.cargo/bin/hyprdwelld (clear it first with an empty ExecStart=).
+ExecStart=/usr/bin/hyprdwelld
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

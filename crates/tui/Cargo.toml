@@ -1,0 +1,15 @@
+[package]
+name = "hyprdwell"
+description = "hyprdwell dashboard and CLI: see where your time went on Hyprland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hyprdwell-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
