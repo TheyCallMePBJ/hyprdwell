@@ -1,9 +1,10 @@
-//! Shared core of hyprdwell: data model, Hyprland protocol parsing and
-//! (later) the event → interval state machine, DB queries and aggregation.
+//! Shared core of hyprdwell: Hyprland protocol parsing, the event → interval
+//! state machine, and storage.
 //!
-//! Everything in this crate is pure: no sockets, no files, no clocks. The
-//! daemon and the TUI do the I/O and feed this crate plain values, so it can be
+//! Everything except [`db`] is pure: no sockets, no files, no clocks. The
+//! daemon does the I/O and feeds these modules plain values, so they can be
 //! unit-tested with scripted inputs.
 
+pub mod db;
 pub mod hyprland;
 pub mod recorder;
