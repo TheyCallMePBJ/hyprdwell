@@ -11,6 +11,8 @@ Type=exec
 ExecStart=/usr/bin/hyprdwelld
 Restart=on-failure
 RestartSec=5
+# Exit status 2: a restart wouldn't help (e.g. another instance is running).
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=graphical-session.target

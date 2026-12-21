@@ -217,6 +217,18 @@ impl Recorder {
         ops
     }
 
+    /// Forgets which rows were written: the open interval continues as a new
+    /// row from the last input's time. Call when the ops from the last
+    /// [`handle`](Self::handle) couldn't be applied. Rows already in the
+    /// database keep their last written end, as after a crash, so nothing is
+    /// counted twice.
+    pub fn resync(&mut self) {
+        self.last_ended = None;
+        if let (Some(segment), Some(now)) = (&mut self.segment, self.last_ms) {
+            *segment = Segment::new(segment.focus.take(), now);
+        }
+    }
+
     fn load(&mut self, snapshot: Snapshot) {
         self.windows = snapshot
             .clients
@@ -807,5 +819,25 @@ mod tests {
         h.ev("10:00", "activewindow>>kitty,tmux\nactivewindowv2>>a");
         h.beat("10:01");
         assert_eq!(h.rows(), [r#"10:00:00-10:01:00 kitty "tmux" @?"#]);
+    }
+
+    #[test]
+    fn after_a_failed_write_recording_resumes_as_a_new_row() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.beat("10:00:30");
+        // The writer fails to apply the 10:01 heartbeat's ops.
+        let _lost = h.rec.handle(t("10:01"), Input::Heartbeat);
+        h.next_beat = Some(t("10:01:30"));
+        h.rec.resync();
+        h.stop("10:02");
+        // Had the old row been extended, the harness would report an overlap.
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:00:30 kitty "tmux" @1"#,
+                r#"10:01:00-10:02:00 kitty "tmux" @1"#,
+            ]
+        );
     }
 }

@@ -1,30 +1,65 @@
 //! `hyprdwelld`: the background recorder.
 //!
 //! Attaches to Hyprland, feeds the snapshot, events and a heartbeat into the
-//! [`Recorder`], and keeps reconnecting across Hyprland restarts. For now the
-//! resulting database operations are only logged; writing them to SQLite is
-//! the next step.
+//! [`Recorder`], writes the resulting intervals to SQLite, and keeps
+//! reconnecting across Hyprland restarts.
+//!
+//! `HYPRDWELL_DB` overrides the database path, e.g. for testing.
 
 mod ipc;
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use hyprdwell_core::db::{self, Writer};
 use hyprdwell_core::hyprland::{Event, parse_event};
 use hyprdwell_core::recorder::{Config, HEARTBEAT_MS, Input, Op, Recorder};
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::ipc::Instance;
 
+/// Exit status for startup errors a restart can't fix (another instance is
+/// running, the database is from a newer version, …). The systemd unit's
+/// `RestartPreventExitStatus=` matches it.
+const EXIT_NO_RESTART: u8 = 2;
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     init_logging();
     info!(version = env!("CARGO_PKG_VERSION"), "hyprdwelld starting");
+    let writer = match open_database() {
+        Ok(writer) => writer,
+        Err(e) => {
+            error!("{e:#}");
+            return ExitCode::from(EXIT_NO_RESTART);
+        }
+    };
+    match run(writer).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+fn open_database() -> Result<Writer> {
+    let path = match std::env::var_os("HYPRDWELL_DB") {
+        Some(path) => PathBuf::from(path),
+        None => db::default_path()?,
+    };
+    let writer = Writer::open(&path).with_context(|| format!("database {}", path.display()))?;
+    info!(path = %path.display(), "recording to database");
+    Ok(writer)
+}
+
+async fn run(writer: Writer) -> Result<()> {
     let mut shutdown = std::pin::pin!(shutdown_signal()?);
-    let mut recording = Recording::new();
+    let mut recording = Recording::new(writer);
     let mut backoff = Backoff::new();
     // Discovery fails the same way every few seconds while Hyprland is down;
     // warn once per distinct error instead of flooding the journal.
@@ -117,22 +152,25 @@ async fn listen(instance: &Instance, recording: &mut Recording) -> Result<()> {
     }
 }
 
-/// The recorder plus the wall clock. Logs the database operations it emits.
+/// The recorder, the wall clock and the database writer.
 struct Recording {
     recorder: Recorder,
+    writer: Writer,
 }
 
 impl Recording {
-    fn new() -> Self {
+    fn new(writer: Writer) -> Self {
         Self {
             recorder: Recorder::new(Config::default()),
+            writer,
         }
     }
 
     fn feed(&mut self, input: Input) {
-        for op in self.recorder.handle(now_ms(), input) {
+        let ops = self.recorder.handle(now_ms(), input);
+        for op in &ops {
             match op {
-                Op::Insert { key, interval } => info!(
+                Op::Insert { key, interval } => debug!(
                     key = key.0,
                     secs = (interval.end_ms - interval.start_ms) / 1000,
                     class = %interval.focus.class,
@@ -143,6 +181,11 @@ impl Recording {
                 ),
                 Op::Extend { key, end_ms } => debug!(key = key.0, end_ms, "extend interval"),
             }
+        }
+        if let Err(e) = self.writer.apply(&ops) {
+            // Like a crash: what's written stays, recording resumes afresh.
+            error!("database write failed, continuing with a new interval: {e}");
+            self.recorder.resync();
         }
     }
 }

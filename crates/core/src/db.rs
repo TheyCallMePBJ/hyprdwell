@@ -2,13 +2,15 @@
 //!
 //! One file, by default `$XDG_DATA_HOME/hyprdwell/hyprdwell.db`, in WAL mode
 //! so the TUI can read while the daemon writes. The daemon is the only writer
-//! and the only one that runs migrations.
+//! and the only one that runs migrations; a lock file next to the database
+//! keeps a second daemon from recording the same time twice.
 //!
 //! This is the one module in `core` that does I/O; the recorder stays pure
 //! and only produces [`Op`]s for [`Writer::apply`].
 
 use std::collections::VecDeque;
-use std::fs::{DirBuilder, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -56,6 +58,8 @@ pub enum Error {
          ({SCHEMA_VERSION}); upgrade hyprdwell"
     )]
     TooNew { found: i64 },
+    #[error("another hyprdwelld is already recording to this database")]
+    Locked(PathBuf),
     #[error("SQLite refused WAL mode (journal mode is {0:?})")]
     NoWal(String),
     #[error("no row known for interval {0:?}")]
@@ -78,11 +82,13 @@ pub struct Writer {
     conn: Connection,
     /// Database row ids of recently inserted intervals, oldest first.
     rows: VecDeque<(Key, i64)>,
+    /// Held for the writer's lifetime; released by the OS even on a crash.
+    _lock: File,
 }
 
 impl Writer {
     /// Opens or creates the database, enables WAL and brings the schema up
-    /// to date.
+    /// to date. Fails with [`Error::Locked`] if another writer has it open.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let io_err = |path: &Path| {
             let path = path.to_owned();
@@ -95,6 +101,27 @@ impl Writer {
                 .create(dir)
                 .map_err(io_err(dir))?;
         }
+
+        // flock on a separate file: SQLite uses POSIX locks on the database
+        // itself, and closing any descriptor of it would drop those.
+        let lock_path = PathBuf::from({
+            let mut p = OsString::from(path);
+            p.push(".lock");
+            p
+        });
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(io_err(&lock_path))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::Locked(path.to_owned())),
+            Err(TryLockError::Error(e)) => return Err(io_err(&lock_path)(e)),
+        }
+
         // Window titles are private. Create the file owner-only before SQLite
         // does; it gives the -wal and -shm files the same permissions.
         OpenOptions::new()
@@ -118,6 +145,7 @@ impl Writer {
         Ok(Self {
             conn,
             rows: VecDeque::with_capacity(RECENT_ROWS),
+            _lock: lock,
         })
     }
 
@@ -275,6 +303,19 @@ mod tests {
 
         let writer = Writer::open(&path).unwrap();
         assert_eq!(rows(&writer.conn).len(), 1);
+    }
+
+    #[test]
+    fn only_one_writer_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        let first = Writer::open(&path).unwrap();
+        let err = Writer::open(&path).unwrap_err();
+        assert!(matches!(err, Error::Locked(_)), "{err}");
+        // Readers don't take the lock.
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        drop(first);
+        Writer::open(&path).unwrap();
     }
 
     #[test]
