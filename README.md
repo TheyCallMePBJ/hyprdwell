@@ -6,8 +6,8 @@ for how long. A terminal UI shows where your time went.
 
 Everything stays local: one SQLite file, no network, no telemetry.
 
-> **Status:** early development. The daemon connects to Hyprland and follows
-> focus changes, but doesn't record anything yet. See the [roadmap](#roadmap).
+> **Status:** early development. The daemon records focus time to SQLite, but
+> there's no way to view it yet. See the [roadmap](#roadmap).
 
 ## Why
 
@@ -108,7 +108,7 @@ recategorizes the past. Data lives in `~/.local/share/hyprdwell/hyprdwell.db`.
 ## Roadmap
 
 - [x] **Listen**: follow Hyprland events, survive restarts, read focus at startup
-- [ ] **Record**: focus intervals in SQLite, systemd service
+- [x] **Record**: focus intervals in SQLite, systemd service
 - [ ] **Look**: `summary` command, TUI views, heatmap, drill-down
 - [ ] **Correctness**: idle, lock and sleep handling; midnight and DST splits
 - [ ] **Polish**: categories, privacy rules, export, retention, AUR package
