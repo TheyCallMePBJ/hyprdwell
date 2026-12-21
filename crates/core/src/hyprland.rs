@@ -82,6 +82,19 @@ pub enum Event {
     Workspace(Workspace),
     /// `focusedmon>>MONITOR,WORKSPACE_NAME`: focus moved to another monitor.
     FocusedMonitor { monitor: String, workspace: String },
+    /// `openwindow>>ADDRESS,WORKSPACE_NAME,CLASS,TITLE`
+    OpenWindow {
+        address: WindowAddress,
+        workspace: String,
+        class: String,
+        title: String,
+    },
+    /// `movewindowv2>>ADDRESS,WORKSPACE_ID,WORKSPACE_NAME`: a window moved to
+    /// another workspace.
+    MoveWindow {
+        address: WindowAddress,
+        workspace: Workspace,
+    },
     /// `closewindow>>ADDRESS`
     CloseWindow(WindowAddress),
     /// `fullscreen>>0|1`: the active workspace entered or left fullscreen.
@@ -149,6 +162,36 @@ pub fn parse_event(line: &str) -> Result<Event, ParseEventError> {
                 workspace: workspace.to_owned(),
             }
         }
+        "openwindow" => {
+            // Four fields with only the title allowed to contain commas, so a
+            // workspace *name* with a comma would misparse. That only skews the
+            // class/title until the window's next title or focus event.
+            let mut f = data.splitn(4, ',');
+            let (Some(addr), Some(workspace), Some(class), Some(title)) =
+                (f.next(), f.next(), f.next(), f.next())
+            else {
+                return Err(malformed());
+            };
+            Event::OpenWindow {
+                address: address(addr)?,
+                workspace: workspace.to_owned(),
+                class: class.to_owned(),
+                title: title.to_owned(),
+            }
+        }
+        "movewindowv2" => {
+            let mut f = data.splitn(3, ',');
+            let (Some(addr), Some(id), Some(ws_name)) = (f.next(), f.next(), f.next()) else {
+                return Err(malformed());
+            };
+            Event::MoveWindow {
+                address: address(addr)?,
+                workspace: Workspace {
+                    id: id.parse().map_err(|_| malformed())?,
+                    name: ws_name.to_owned(),
+                },
+            }
+        }
         "closewindow" => Event::CloseWindow(address(data)?),
         "fullscreen" => match data {
             "0" => Event::Fullscreen(false),
@@ -173,9 +216,18 @@ pub struct FocusedWindow {
     pub fullscreen: bool,
 }
 
-/// Focus state at a point in time, read from the command socket. Used on
-/// startup and after reconnecting, so the first interval isn't lost while
-/// waiting for the next event.
+/// A window as reported by `j/clients`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    pub address: WindowAddress,
+    pub class: String,
+    pub title: String,
+    pub workspace: Workspace,
+}
+
+/// Window and focus state at a point in time, read from the command socket.
+/// Used on startup and after reconnecting, so the first interval isn't lost
+/// while waiting for the next event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// `None` when no window has focus (e.g. an empty workspace).
@@ -184,6 +236,8 @@ pub struct Snapshot {
     pub workspace: Option<Workspace>,
     /// Name of the focused monitor (e.g. `DP-4`).
     pub monitor: Option<String>,
+    /// All open windows, so later focus events can be resolved to a workspace.
+    pub clients: Vec<Client>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -195,8 +249,13 @@ pub enum ParseReplyError {
 }
 
 impl Snapshot {
-    /// Builds a snapshot from the replies to `j/activewindow` and `j/monitors`.
-    pub fn from_replies(active_window: &str, monitors: &str) -> Result<Self, ParseReplyError> {
+    /// Builds a snapshot from the replies to `j/activewindow`, `j/monitors`
+    /// and `j/clients`.
+    pub fn from_replies(
+        active_window: &str,
+        monitors: &str,
+        clients: &str,
+    ) -> Result<Self, ParseReplyError> {
         let window = parse_active_window(active_window)?;
         let monitor = parse_focused_monitor(monitors)?;
         let workspace = window
@@ -207,8 +266,34 @@ impl Snapshot {
             window,
             workspace,
             monitor: monitor.map(|m| m.name),
+            clients: parse_clients(clients)?,
         })
     }
+}
+
+/// Parses the reply to `j/clients`.
+pub fn parse_clients(json: &str) -> Result<Vec<Client>, ParseReplyError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        address: String,
+        #[serde(default)]
+        class: String,
+        #[serde(default)]
+        title: String,
+        workspace: Workspace,
+    }
+
+    let raw: Vec<Raw> = serde_json::from_str(json)?;
+    raw.into_iter()
+        .map(|r| {
+            Ok(Client {
+                address: r.address.parse()?,
+                class: r.class,
+                title: r.title,
+                workspace: r.workspace,
+            })
+        })
+        .collect()
 }
 
 /// Parses the reply to `j/activewindow`. Hyprland replies `{}` when nothing
@@ -351,6 +436,37 @@ mod tests {
     }
 
     #[test]
+    fn open_and_move_window() {
+        assert_eq!(
+            ok("openwindow>>55aeb70c6be0,2,com.mitchellh.ghostty,vim a, b"),
+            Event::OpenWindow {
+                address: WindowAddress(0x55ae_b70c_6be0),
+                workspace: "2".into(),
+                class: "com.mitchellh.ghostty".into(),
+                title: "vim a, b".into(),
+            }
+        );
+        assert_eq!(
+            ok("movewindowv2>>55aeb70c6be0,-98,special:scratch,pad"),
+            Event::MoveWindow {
+                address: WindowAddress(0x55ae_b70c_6be0),
+                workspace: Workspace {
+                    id: -98,
+                    name: "special:scratch,pad".into(),
+                },
+            }
+        );
+        assert!(matches!(
+            parse_event("openwindow>>55aeb70c6be0,2,class"),
+            Err(ParseEventError::Malformed { .. })
+        ));
+        assert!(matches!(
+            parse_event("movewindowv2>>55aeb70c6be0,x,2"),
+            Err(ParseEventError::Malformed { .. })
+        ));
+    }
+
+    #[test]
     fn close_and_fullscreen() {
         assert_eq!(
             ok("closewindow>>560930f83450"),
@@ -411,9 +527,40 @@ mod tests {
           "activeWorkspace": { "id": 6, "name": "6" } }
     ]"#;
 
+    // Trimmed reply to `j/clients` from Hyprland 0.57.2.
+    const CLIENTS: &str = r#"[
+        { "address": "0x560930f83450", "mapped": true, "hidden": false,
+          "workspace": { "address": "1", "id": 1, "type": "normal", "name": "1" },
+          "monitor": 0, "class": "app.zen_browser.zen",
+          "title": "All workflows — Zen Browser", "fullscreen": 0 },
+        { "address": "0x55aeb70c6be0", "mapped": true, "hidden": false,
+          "workspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+          "monitor": 0, "class": "com.mitchellh.ghostty", "title": "tmux",
+          "fullscreen": 0 }
+    ]"#;
+
+    #[test]
+    fn clients() {
+        let clients = parse_clients(CLIENTS).unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(
+            clients[1],
+            Client {
+                address: WindowAddress(0x55ae_b70c_6be0),
+                class: "com.mitchellh.ghostty".into(),
+                title: "tmux".into(),
+                workspace: Workspace {
+                    id: 2,
+                    name: "2".into()
+                },
+            }
+        );
+    }
+
     #[test]
     fn snapshot_with_focused_window() {
-        let snap = Snapshot::from_replies(ACTIVE_WINDOW, MONITORS).unwrap();
+        let snap = Snapshot::from_replies(ACTIVE_WINDOW, MONITORS, CLIENTS).unwrap();
+        assert_eq!(snap.clients.len(), 2);
         let w = snap.window.unwrap();
         assert_eq!(w.address, WindowAddress(0x5609_30f8_3450));
         assert_eq!(w.class, "app.zen_browser.zen");
@@ -431,7 +578,7 @@ mod tests {
 
     #[test]
     fn snapshot_with_nothing_focused_uses_monitor_workspace() {
-        let snap = Snapshot::from_replies("{}", MONITORS).unwrap();
+        let snap = Snapshot::from_replies("{}", MONITORS, "[]").unwrap();
         assert_eq!(snap.window, None);
         assert_eq!(
             snap.workspace,
@@ -445,7 +592,7 @@ mod tests {
 
     #[test]
     fn snapshot_with_no_monitors() {
-        let snap = Snapshot::from_replies("{}", "[]").unwrap();
+        let snap = Snapshot::from_replies("{}", "[]", "[]").unwrap();
         assert_eq!(snap.window, None);
         assert_eq!(snap.workspace, None);
         assert_eq!(snap.monitor, None);

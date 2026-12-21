@@ -6,3 +6,4 @@
 //! unit-tested with scripted inputs.
 
 pub mod hyprland;
+pub mod recorder;

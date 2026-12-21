@@ -69,11 +69,12 @@ impl Instance {
             .with_context(|| format!("query {request:?} on {}", path.display()))
     }
 
-    /// Reads the current focus state.
+    /// Reads the current window and focus state.
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let active = self.query("j/activewindow").await?;
         let monitors = self.query("j/monitors").await?;
-        Snapshot::from_replies(&active, &monitors).context("parse focus snapshot")
+        let clients = self.query("j/clients").await?;
+        Snapshot::from_replies(&active, &monitors, &clients).context("parse focus snapshot")
     }
 
     /// Connects to the event socket.
@@ -99,15 +100,18 @@ impl EventStream {
     /// Returns the next event line without its newline, or `None` once
     /// Hyprland closes the socket. Window titles aren't guaranteed to be valid
     /// UTF-8, so invalid bytes are replaced rather than failing the stream.
+    ///
+    /// Cancel-safe, for use in `select!`: bytes of a partly read line stay in
+    /// `buf` and the next call completes the line.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        self.buf.clear();
-        if self.reader.read_until(b'\n', &mut self.buf).await? == 0 {
+        let n = self.reader.read_until(b'\n', &mut self.buf).await?;
+        if n == 0 && self.buf.is_empty() {
             return Ok(None);
         }
-        if self.buf.last() == Some(&b'\n') {
-            self.buf.pop();
-        }
-        Ok(Some(String::from_utf8_lossy(&self.buf).into_owned()))
+        let line = self.buf.strip_suffix(b"\n").unwrap_or(&self.buf);
+        let line = String::from_utf8_lossy(line).into_owned();
+        self.buf.clear();
+        Ok(Some(line))
     }
 }
 

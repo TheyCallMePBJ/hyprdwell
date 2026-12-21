@@ -1,15 +1,19 @@
 //! `hyprdwelld`: the background recorder.
 //!
-//! Milestone 0: attach to Hyprland, log the focus snapshot and every parsed
-//! event, and keep reconnecting across Hyprland restarts. Nothing is recorded
-//! yet.
+//! Attaches to Hyprland, feeds the snapshot, events and a heartbeat into the
+//! [`Recorder`], and keeps reconnecting across Hyprland restarts. For now the
+//! resulting database operations are only logged; writing them to SQLite is
+//! the next step.
 
 mod ipc;
 
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use hyprdwell_core::hyprland::{Event, parse_event};
+use hyprdwell_core::recorder::{Config, HEARTBEAT_MS, Input, Op, Recorder};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::ipc::Instance;
@@ -18,30 +22,34 @@ use crate::ipc::Instance;
 async fn main() -> Result<()> {
     init_logging();
     info!(version = env!("CARGO_PKG_VERSION"), "hyprdwelld starting");
-    tokio::select! {
-        () = run() => unreachable!("run() never returns"),
-        res = shutdown_signal() => {
-            res?;
-            info!("shutting down");
-            Ok(())
-        }
-    }
-}
 
-/// Attach, listen until the connection drops, back off, repeat.
-async fn run() {
+    let mut shutdown = std::pin::pin!(shutdown_signal()?);
+    let mut recording = Recording::new();
     let mut backoff = Backoff::new();
     // Discovery fails the same way every few seconds while Hyprland is down;
     // warn once per distinct error instead of flooding the journal.
     let mut last_discover_error = None;
+
     loop {
         match Instance::discover() {
             Ok(instance) => {
                 last_discover_error = None;
                 let connected_at = Instant::now();
-                match listen(&instance).await {
-                    Ok(()) => warn!("event socket closed (Hyprland exited or restarted?)"),
-                    Err(e) => warn!("lost Hyprland connection: {e:#}"),
+                let shutting_down = tokio::select! {
+                    () = &mut shutdown => true,
+                    res = listen(&instance, &mut recording) => {
+                        match res {
+                            Ok(()) => warn!("event socket closed (Hyprland exited or restarted?)"),
+                            Err(e) => warn!("lost Hyprland connection: {e:#}"),
+                        }
+                        false
+                    }
+                };
+                // Either way, close the open interval now rather than leaving
+                // it to end at the last heartbeat.
+                recording.feed(Input::Stop);
+                if shutting_down {
+                    break;
                 }
                 // A connection that lasted a while means things were healthy;
                 // retry quickly instead of carrying an old long delay.
@@ -61,11 +69,16 @@ async fn run() {
         }
         let delay = backoff.next_delay();
         debug!(?delay, "reconnecting after delay");
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            () = &mut shutdown => break,
+            () = tokio::time::sleep(delay) => {}
+        }
     }
+    info!("shutting down");
+    Ok(())
 }
 
-async fn listen(instance: &Instance) -> Result<()> {
+async fn listen(instance: &Instance, recording: &mut Recording) -> Result<()> {
     // Connect to the event socket *before* taking the snapshot: an event that
     // lands in between is then buffered rather than missed. Replaying it on top
     // of the snapshot is harmless because it describes the same state.
@@ -73,29 +86,85 @@ async fn listen(instance: &Instance) -> Result<()> {
     info!(signature = %instance.signature, "connected to Hyprland");
 
     match instance.snapshot().await {
-        Ok(snapshot) => info!(?snapshot, "initial focus"),
-        Err(e) => warn!("couldn't read initial focus, waiting for the next event: {e:#}"),
+        Ok(snapshot) => {
+            debug!(?snapshot, "initial state");
+            recording.feed(Input::Snapshot(snapshot));
+        }
+        Err(e) => warn!("couldn't read initial state, continuing from events: {e:#}"),
     }
 
-    while let Some(line) = events.next_line().await? {
-        match parse_event(&line) {
-            Ok(Event::Other { name, .. }) => debug!(event = %name, "ignored event"),
-            Ok(event) => info!(?event),
-            Err(e) => warn!("{e}"),
+    let period = Duration::from_millis(HEARTBEAT_MS.unsigned_abs());
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            line = events.next_line() => {
+                let Some(line) = line? else {
+                    return Ok(());
+                };
+                match parse_event(&line) {
+                    Ok(Event::Other { name, .. }) => debug!(event = %name, "ignored event"),
+                    Ok(event) => {
+                        debug!(?event);
+                        recording.feed(Input::Event(event));
+                    }
+                    Err(e) => warn!("{e}"),
+                }
+            }
+            _ = heartbeat.tick() => recording.feed(Input::Heartbeat),
         }
     }
-    Ok(())
 }
 
-async fn shutdown_signal() -> Result<()> {
+/// The recorder plus the wall clock. Logs the database operations it emits.
+struct Recording {
+    recorder: Recorder,
+}
+
+impl Recording {
+    fn new() -> Self {
+        Self {
+            recorder: Recorder::new(Config::default()),
+        }
+    }
+
+    fn feed(&mut self, input: Input) {
+        for op in self.recorder.handle(now_ms(), input) {
+            match op {
+                Op::Insert { key, interval } => info!(
+                    key = key.0,
+                    secs = (interval.end_ms - interval.start_ms) / 1000,
+                    class = %interval.focus.class,
+                    title = %interval.focus.title,
+                    workspace = interval.focus.workspace.as_deref().unwrap_or("?"),
+                    monitor = interval.focus.monitor.as_deref().unwrap_or("?"),
+                    "insert interval",
+                ),
+                Op::Extend { key, end_ms } => debug!(key = key.0, end_ms, "extend interval"),
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Resolves on SIGTERM or SIGINT. Handlers are installed immediately, so a
+/// signal that arrives before the future is first polled isn't lost.
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-    }
-    Ok(())
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    })
 }
 
 /// Exponential reconnect delay: 250 ms doubling up to 5 s.

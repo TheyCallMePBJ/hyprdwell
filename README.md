@@ -43,7 +43,7 @@ almost nothing. No polling.
 
 ## Install
 
-From source (Rust 1.85+):
+From source (Rust 1.88+):
 
 ```bash
 cargo install --path crates/daemon
