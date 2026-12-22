@@ -5,6 +5,7 @@
 //! daemon does the I/O and feeds these modules plain values, so they can be
 //! unit-tested with scripted inputs.
 
+pub mod apps;
 pub mod db;
 pub mod hyprland;
 pub mod privacy;

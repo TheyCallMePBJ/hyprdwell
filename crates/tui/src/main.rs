@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
+use hyprdwell_core::apps::AppNames;
 use hyprdwell_core::db::{self, Reader};
 use hyprdwell_core::summary::{Summary, summarize};
 use jiff::ZonedDateTime;
@@ -57,9 +58,9 @@ fn summary(args: &SummaryArgs) -> Result<()> {
     let reader = open_reader()?;
     let summary = summarize(&reader.intervals(start_ms, end_ms)?, start_ms, end_ms);
     if args.json {
-        println!("{}", to_json(&summary, &range));
+        println!("{}", to_json(&summary, &range, &AppNames::load()));
     } else {
-        print!("{}", to_text(&summary, &range.label));
+        print!("{}", to_text(&summary, &range.label, &AppNames::load()));
     }
     Ok(())
 }
@@ -110,7 +111,7 @@ impl Range {
 /// Apps with less time than this are folded into one line in text output.
 const FOLD_BELOW_MS: i64 = 60_000;
 
-fn to_text(summary: &Summary, label: &str) -> String {
+fn to_text(summary: &Summary, label: &str, names: &AppNames) -> String {
     let mut out = format!("{label}: {}\n", duration(summary.total_ms));
     if summary.apps.is_empty() {
         out.push_str("Nothing recorded.\n");
@@ -125,7 +126,10 @@ fn to_text(summary: &Summary, label: &str) -> String {
         (shown, rest) if !shown.is_empty() && rest.len() >= 2 => (shown, rest),
         _ => (&summary.apps[..], &[][..]),
     };
-    let mut lines: Vec<(i64, String)> = apps.iter().map(|a| (a.ms, a.class.clone())).collect();
+    let mut lines: Vec<(i64, String)> = apps
+        .iter()
+        .map(|a| (a.ms, names.name(&a.class).to_owned()))
+        .collect();
     if !rest.is_empty() {
         let ms = rest.iter().map(|a| a.ms).sum();
         lines.push((ms, format!("{} more under a minute", rest.len())));
@@ -143,7 +147,7 @@ fn to_text(summary: &Summary, label: &str) -> String {
     out
 }
 
-fn to_json(summary: &Summary, range: &Range) -> serde_json::Value {
+fn to_json(summary: &Summary, range: &Range, names: &AppNames) -> serde_json::Value {
     let rfc3339 = |z: &ZonedDateTime| z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
     json!({
         "start": rfc3339(&range.start),
@@ -151,6 +155,7 @@ fn to_json(summary: &Summary, range: &Range) -> serde_json::Value {
         "total_secs": summary.total_ms / 1000,
         "apps": summary.apps.iter().map(|a| json!({
             "class": a.class,
+            "name": names.name(&a.class),
             "secs": a.ms / 1000,
         })).collect::<Vec<_>>(),
     })
@@ -203,7 +208,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            to_text(&summary, "Today, Tue 22 Dec"),
+            to_text(&summary, "Today, Tue 22 Dec", &AppNames::default()),
             "Today, Tue 22 Dec: 1h 06m\n\
              \n  \
              1h 01m   93%  app.zen_browser.zen\n  \
@@ -229,7 +234,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            to_text(&summary, "Today"),
+            to_text(&summary, "Today", &AppNames::default()),
             "Today: 1h 01m\n\
              \n  \
              1h 00m   98%  zen\n  \
@@ -237,17 +242,17 @@ mod tests {
         );
         // A single brief app isn't worth folding.
         summary.apps.truncate(2);
-        assert!(to_text(&summary, "Today").contains("steam"));
+        assert!(to_text(&summary, "Today", &AppNames::default()).contains("steam"));
         // Nor is everything, early in the day.
         summary.apps.remove(0);
-        assert!(to_text(&summary, "Today").contains("steam"));
+        assert!(to_text(&summary, "Today", &AppNames::default()).contains("steam"));
     }
 
     #[test]
     fn text_output_when_empty() {
         let summary = summarize(&[], 0, 1);
         assert_eq!(
-            to_text(&summary, "Today, Tue 22 Dec"),
+            to_text(&summary, "Today, Tue 22 Dec", &AppNames::default()),
             "Today, Tue 22 Dec: 0s\nNothing recorded.\n"
         );
     }
@@ -271,7 +276,7 @@ mod tests {
             range.start.to_string(),
             "2026-12-22T00:00:00+05:30[Asia/Kolkata]"
         );
-        let json = to_json(&summarize(&[], 0, 1), &range);
+        let json = to_json(&summarize(&[], 0, 1), &range, &AppNames::default());
         assert_eq!(json["start"], "2026-12-22T00:00:00+05:30");
         assert_eq!(json["end"], "2026-12-22T14:30:00+05:30");
     }
