@@ -1,5 +1,5 @@
 //! Shared core of hyprdwell: Hyprland protocol parsing, the event → interval
-//! state machine, and storage.
+//! state machine, storage, and aggregation for the views.
 //!
 //! Everything except [`db`] is pure: no sockets, no files, no clocks. The
 //! daemon does the I/O and feeds these modules plain values, so they can be
@@ -8,3 +8,4 @@
 pub mod db;
 pub mod hyprland;
 pub mod recorder;
+pub mod summary;

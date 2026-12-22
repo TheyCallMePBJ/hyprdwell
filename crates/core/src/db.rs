@@ -1,4 +1,5 @@
-//! SQLite storage: schema, migrations and the daemon's writer.
+//! SQLite storage: schema, migrations, the daemon's writer and the
+//! read-only reader used by the CLI and TUI.
 //!
 //! One file, by default `$XDG_DATA_HOME/hyprdwell/hyprdwell.db`, in WAL mode
 //! so the TUI can read while the daemon writes. The daemon is the only writer
@@ -16,9 +17,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
-use crate::recorder::{Interval, Key, Op};
+use crate::recorder::{Focus, Interval, Key, Op};
 
 /// Schema changes, applied in order; `PRAGMA user_version` counts how many
 /// have run. Never edit a released migration: append a new one.
@@ -62,6 +63,17 @@ pub enum Error {
     Locked(PathBuf),
     #[error("SQLite refused WAL mode (journal mode is {0:?})")]
     NoWal(String),
+    #[error(
+        "no database at {} yet; is hyprdwelld running? \
+         (systemctl --user status hyprdwelld)",
+        .0.display()
+    )]
+    Missing(PathBuf),
+    #[error(
+        "database schema version {found} is older than this hyprdwell expects \
+         ({SCHEMA_VERSION}); restart hyprdwelld to upgrade it"
+    )]
+    TooOld { found: i64 },
     #[error("no row known for interval {0:?}")]
     UnknownKey(Key),
     #[error(transparent)]
@@ -183,6 +195,53 @@ impl Writer {
     }
 }
 
+/// Read-only handle for the CLI and TUI. Never creates, migrates or locks the
+/// database, so it can be open while the daemon records.
+#[derive(Debug)]
+pub struct Reader {
+    conn: Connection,
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        if !path.exists() {
+            return Err(Error::Missing(path.to_owned()));
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match found.cmp(&SCHEMA_VERSION) {
+            std::cmp::Ordering::Less => Err(Error::TooOld { found }),
+            std::cmp::Ordering::Greater => Err(Error::TooNew { found }),
+            std::cmp::Ordering::Equal => Ok(Self { conn }),
+        }
+    }
+
+    /// Active (non-idle) intervals overlapping `[start_ms, end_ms)`, clipped
+    /// to that range, oldest first. The open interval is included up to its
+    /// last heartbeat.
+    pub fn intervals(&self, start_ms: i64, end_ms: i64) -> Result<Vec<Interval>, Error> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT start_ms, end_ms, class, title, workspace, monitor FROM intervals
+             WHERE idle = 0 AND start_ms < ?2 AND end_ms > ?1
+             ORDER BY start_ms",
+        )?;
+        let rows = stmt.query_map(params![start_ms, end_ms], |r| {
+            Ok(Interval {
+                start_ms: r.get::<_, i64>(0)?.max(start_ms),
+                end_ms: r.get::<_, i64>(1)?.min(end_ms),
+                focus: Focus {
+                    class: r.get(2)?,
+                    title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    workspace: r.get(4)?,
+                    monitor: r.get(5)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
 fn insert(tx: &Transaction<'_>, interval: &Interval) -> Result<i64, Error> {
     let f = &interval.focus;
     tx.prepare_cached(
@@ -222,7 +281,7 @@ mod tests {
 
     use super::*;
     use crate::hyprland::{Client, FocusedWindow, Snapshot, WindowAddress, Workspace, parse_event};
-    use crate::recorder::{Config, Focus, Input, Recorder};
+    use crate::recorder::{Config, Input, Recorder};
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -316,6 +375,83 @@ mod tests {
         Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         drop(first);
         Writer::open(&path).unwrap();
+    }
+
+    #[test]
+    fn reader_clips_to_the_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        let mut writer = Writer::open(&path).unwrap();
+        writer
+            .apply(&[
+                Op::Insert {
+                    key: Key(0),
+                    interval: interval(1_000, 5_000, "kitty"),
+                },
+                Op::Insert {
+                    key: Key(1),
+                    interval: interval(5_000, 9_000, "firefox"),
+                },
+                Op::Insert {
+                    key: Key(2),
+                    interval: interval(9_000, 12_000, "zed"),
+                },
+            ])
+            .unwrap();
+        let reader = Reader::open(&path).unwrap();
+        let got: Vec<_> = reader
+            .intervals(4_000, 9_000)
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.start_ms, i.end_ms, i.focus.class))
+            .collect();
+        // zed starts exactly at the end of the range, so it's excluded.
+        assert_eq!(
+            got,
+            [
+                (4_000, 5_000, "kitty".into()),
+                (5_000, 9_000, "firefox".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_works_after_the_writer_closed() {
+        // A clean shutdown checkpoints and removes the WAL; read-only opens
+        // must still work then.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        let mut writer = Writer::open(&path).unwrap();
+        writer
+            .apply(&[Op::Insert {
+                key: Key(0),
+                interval: interval(1_000, 2_000, "kitty"),
+            }])
+            .unwrap();
+        drop(writer);
+        assert!(!tmp.path().join("hyprdwell.db-wal").exists());
+        assert_eq!(
+            Reader::open(&path)
+                .unwrap()
+                .intervals(0, 10_000)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn reader_does_not_create_or_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        assert!(matches!(Reader::open(&path), Err(Error::Missing(_))));
+        assert!(!path.exists());
+
+        Connection::open(&path).unwrap(); // empty database, version 0
+        assert!(matches!(
+            Reader::open(&path),
+            Err(Error::TooOld { found: 0 })
+        ));
     }
 
     #[test]
