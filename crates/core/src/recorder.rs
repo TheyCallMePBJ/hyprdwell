@@ -45,6 +45,7 @@
 use std::collections::HashMap;
 
 use crate::hyprland::{ActiveWindow, Event, Snapshot, WindowAddress};
+use crate::privacy;
 
 /// How often the daemon should send [`Input::Heartbeat`].
 pub const HEARTBEAT_MS: i64 = 30_000;
@@ -70,7 +71,8 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Focus {
     pub class: String,
-    pub title: String,
+    /// `None` when withheld for privacy (see [`crate::privacy`]).
+    pub title: Option<String>,
     /// `None` if the window's workspace was never reported.
     pub workspace: Option<String>,
     pub monitor: Option<String>,
@@ -310,7 +312,7 @@ impl Recorder {
         let window = self.windows.get(&self.focused?)?;
         Some(Focus {
             class: window.class.clone(),
-            title: window.title.clone(),
+            title: (!privacy::is_private_title(&window.title)).then(|| window.title.clone()),
             workspace: window.workspace.clone(),
             monitor: self.monitor.clone(),
         })
@@ -528,18 +530,22 @@ mod tests {
             self.feed(at, Input::Stop)
         }
 
-        /// Rows as `start-end class "title" @workspace`, in time order.
+        /// Rows as `start-end class "title" @workspace` (`<no title>` when
+        /// withheld), in time order.
         fn rows(&self) -> Vec<String> {
             let mut rows: Vec<_> = self.rows.values().collect();
             rows.sort_by_key(|r| r.start_ms);
             rows.iter()
                 .map(|r| {
                     format!(
-                        "{}-{} {} {:?} @{}",
+                        "{}-{} {} {} @{}",
                         fmt_t(r.start_ms),
                         fmt_t(r.end_ms),
                         r.focus.class,
-                        r.focus.title,
+                        r.focus
+                            .title
+                            .as_ref()
+                            .map_or("<no title>".into(), |t| format!("{t:?}")),
                         r.focus.workspace.as_deref().unwrap_or("?"),
                     )
                 })
@@ -837,6 +843,34 @@ mod tests {
             [
                 r#"10:00:00-10:00:30 kitty "tmux" @1"#,
                 r#"10:01:00-10:02:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn private_windows_are_recorded_without_titles() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.ev(
+            "10:01",
+            "openwindow>>f,2,app.zen_browser.zen,Zen Browser Private Browsing\n\
+             activewindow>>app.zen_browser.zen,Zen Browser Private Browsing\n\
+             activewindowv2>>f",
+        );
+        // Switching tabs inside the private window doesn't split the row, so
+        // even the timing of tab switches isn't kept.
+        h.ev(
+            "10:02",
+            "windowtitlev2>>f,Secret — Zen Browser Private Browsing\n\
+             activewindow>>app.zen_browser.zen,Secret — Zen Browser Private Browsing\n\
+             activewindowv2>>f",
+        );
+        h.stop("10:03");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:01:00 kitty "tmux" @1"#,
+                "10:01:00-10:03:00 app.zen_browser.zen <no title> @2",
             ]
         );
     }

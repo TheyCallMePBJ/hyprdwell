@@ -7,5 +7,6 @@
 
 pub mod db;
 pub mod hyprland;
+pub mod privacy;
 pub mod recorder;
 pub mod summary;

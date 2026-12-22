@@ -174,7 +174,7 @@ impl Recording {
                     key = key.0,
                     secs = (interval.end_ms - interval.start_ms) / 1000,
                     class = %interval.focus.class,
-                    title = %interval.focus.title,
+                    title = ?interval.focus.title,
                     workspace = interval.focus.workspace.as_deref().unwrap_or("?"),
                     monitor = interval.focus.monitor.as_deref().unwrap_or("?"),
                     "insert interval",

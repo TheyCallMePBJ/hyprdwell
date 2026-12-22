@@ -37,6 +37,14 @@ const MIGRATIONS: &[&str] = &[
          idle      INTEGER NOT NULL DEFAULT 0
      ) STRICT;
      CREATE INDEX intervals_start ON intervals (start_ms);",
+    // 2: withhold titles of private browser windows recorded before the
+    // built-in privacy rule existed. Same markers as
+    // `privacy::PRIVATE_TITLE_MARKERS` at the time; LIKE is case-insensitive.
+    "UPDATE intervals SET title = NULL
+     WHERE title LIKE '%private browsing%'
+        OR title LIKE '%(incognito)%'
+        OR title LIKE '%(private)%'
+        OR title LIKE '%inprivate%';",
 ];
 
 /// Schema version this build reads and writes.
@@ -153,7 +161,15 @@ impl Writer {
         // never corrupts; the heartbeat already accepts losing 30 s.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        migrate(&mut conn)?;
+        // Zero out deleted and overwritten content instead of leaving it in
+        // free space, so withheld titles don't linger in the file.
+        conn.pragma_update(None, "secure_delete", true)?;
+        if migrate(&mut conn)? == Migrated::Upgraded {
+            // Migrations may withhold data that predates secure_delete: rewrite
+            // the file and empty the WAL so no old copies survive.
+            conn.execute_batch("VACUUM")?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
         Ok(Self {
             conn,
             rows: VecDeque::with_capacity(RECENT_ROWS),
@@ -232,7 +248,7 @@ impl Reader {
                 end_ms: r.get::<_, i64>(1)?.min(end_ms),
                 focus: Focus {
                     class: r.get(2)?,
-                    title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    title: r.get(3)?,
                     workspace: r.get(4)?,
                     monitor: r.get(5)?,
                 },
@@ -259,7 +275,17 @@ fn insert(tx: &Transaction<'_>, interval: &Interval) -> Result<i64, Error> {
     Ok(tx.last_insert_rowid())
 }
 
-fn migrate(conn: &mut Connection) -> Result<(), Error> {
+#[derive(Debug, PartialEq, Eq)]
+enum Migrated {
+    /// Already up to date.
+    Current,
+    /// Freshly created.
+    Created,
+    /// An existing database was brought up to date.
+    Upgraded,
+}
+
+fn migrate(conn: &mut Connection) -> Result<Migrated, Error> {
     // IMMEDIATE takes the write lock up front, so two processes starting at
     // once can't both run the same migration.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -272,7 +298,11 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
         tx.pragma_update(None, "user_version", version)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(match found {
+        0 => Migrated::Created,
+        SCHEMA_VERSION => Migrated::Current,
+        _ => Migrated::Upgraded,
+    })
 }
 
 #[cfg(test)]
@@ -309,7 +339,7 @@ mod tests {
             end_ms,
             focus: Focus {
                 class: class.into(),
-                title: "t".into(),
+                title: Some("t".into()),
                 workspace: Some("1".into()),
                 monitor: Some("DP-1".into()),
             },
@@ -452,6 +482,63 @@ mod tests {
             Reader::open(&path),
             Err(Error::TooOld { found: 0 })
         ));
+    }
+
+    #[test]
+    fn migration_2_strips_private_titles_like_the_recorder_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        let titles = [
+            "tmux",
+            "Portia de Rossi - IMDb — Zen Browser Private Browsing",
+            "Zen Browser Private Browsing",
+            "New Tab - Google Chrome (Incognito)",
+            "Vivaldi (PRIVATE)",
+            "Bing - [InPrivate] - Microsoft Edge",
+            "Private equity - Wikipedia — Zen Browser",
+        ];
+        // A database as left by a version-1 daemon.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        for (i, title) in (0_i64..).zip(titles) {
+            conn.execute(
+                "INSERT INTO intervals (start_ms, end_ms, class, title) VALUES (?1, ?2, 'zen', ?3)",
+                params![i * 10, i * 10 + 5, title],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let writer = Writer::open(&path).unwrap();
+        let kept: Vec<Option<String>> = writer
+            .conn
+            .prepare("SELECT title FROM intervals ORDER BY start_ms")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected: Vec<Option<String>> = titles
+            .iter()
+            .map(|t| (!crate::privacy::is_private_title(t)).then(|| (*t).to_owned()))
+            .collect();
+        assert_eq!(kept, expected);
+        assert_eq!(kept.iter().filter(|t| t.is_none()).count(), 5);
+
+        // Not just the rows: no copy may survive anywhere in the files.
+        drop(writer);
+        for file in ["hyprdwell.db", "hyprdwell.db-wal"] {
+            let Ok(bytes) = std::fs::read(tmp.path().join(file)) else {
+                continue;
+            };
+            let found = bytes
+                .windows(7)
+                .filter(|w| w.eq_ignore_ascii_case(b"private"))
+                .count();
+            // "Private equity" is a normal title and stays.
+            assert_eq!(found, 1, "{file} still holds private titles");
+        }
     }
 
     #[test]

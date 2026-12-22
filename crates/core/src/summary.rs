@@ -58,7 +58,7 @@ mod tests {
             end_ms,
             focus: Focus {
                 class: class.into(),
-                title: String::new(),
+                title: None,
                 workspace: None,
                 monitor: None,
             },

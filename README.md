@@ -24,8 +24,9 @@ almost nothing. No polling.
 - **TUI dashboard**: today, week and month views, top apps and categories,
   an hour-by-hour heatmap, and a per-app drill-down into window titles
 - **Categories** from regex rules on window class and title
-- **Privacy controls**: don't store window titles at all, or strip them for
-  specific apps
+- **Privacy controls**: private and incognito browser windows never have
+  their titles stored; you can also turn titles off entirely, or strip them
+  for specific apps
 - **Scriptable**: `hyprdwell summary --today --json` for status bars, plus
   CSV/JSON export
 
