@@ -2,9 +2,11 @@
 //!
 //! On Wayland an app's class (its app id) is usually its desktop file id:
 //! `org.gnome.Nautilus` → `org.gnome.Nautilus.desktop` → `Name=Files`. Some
-//! apps set `StartupWMClass` in their entry instead. Classes with no matching
-//! entry are shown as they are.
+//! apps set `StartupWMClass` in their entry instead. Steam games run through
+//! Proton are named from their Steam manifests (see [`crate::steam`]). Other
+//! classes with no matching entry are shown as they are.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -26,13 +28,27 @@ pub struct AppNames {
     ids_lower: HashMap<String, String>,
     /// Lowercase `StartupWMClass` → name.
     wm_classes: HashMap<String, String>,
+    /// Steam data directories, for games run through Proton.
+    steam_roots: Vec<PathBuf>,
+    /// Steam game names by app id, read on first need: libraries can be on
+    /// slow or sleeping disks.
+    steam_games: OnceCell<HashMap<u32, String>>,
 }
 
 impl AppNames {
-    /// Loads desktop entries from the XDG data directories.
+    /// Loads desktop entries from the XDG data directories, and names Steam
+    /// games from the local Steam install.
     #[must_use]
     pub fn load() -> Self {
-        Self::from_dirs(&application_dirs())
+        Self::from_dirs(&application_dirs()).with_steam_roots(crate::steam::roots())
+    }
+
+    /// Also names Steam games installed under these Steam data directories.
+    #[must_use]
+    pub fn with_steam_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.steam_roots = roots;
+        self.steam_games = OnceCell::new();
+        self
     }
 
     /// Loads desktop entries from `dirs`, highest precedence first.
@@ -68,17 +84,30 @@ impl AppNames {
         names
     }
 
-    /// The app's name, or `class` itself when no desktop entry matches.
+    /// The app's name, or `class` itself when neither a desktop entry nor an
+    /// installed Steam game matches.
     #[must_use]
     pub fn name<'a>(&'a self, class: &'a str) -> &'a str {
         if let Some(found) = self.ids.get(class) {
             return found.as_deref().unwrap_or(class);
         }
         let lower = class.to_lowercase();
-        self.wm_classes
+        if let Some(name) = self
+            .wm_classes
             .get(&lower)
             .or_else(|| self.ids_lower.get(&lower))
-            .map_or(class, String::as_str)
+        {
+            return name;
+        }
+        if let Some(id) = crate::steam::app_id(class)
+            && let Some(name) = self
+                .steam_games
+                .get_or_init(|| crate::steam::game_names(&self.steam_roots))
+                .get(&id)
+        {
+            return name;
+        }
+        class
     }
 }
 
@@ -227,5 +256,29 @@ mod tests {
         assert_eq!(names.name("mpv"), "mpv");
         assert_eq!(names.name("junk"), "junk");
         assert_eq!(names.name("unknown.app"), "unknown.app");
+    }
+
+    #[test]
+    fn names_steam_games_from_their_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("applications");
+        let steam = tmp.path().join("Steam");
+        write(
+            &steam,
+            "steamapps/appmanifest_774361.acf",
+            "\"AppState\"\n{\n\t\"name\"\t\t\"Blasphemous\"\n}\n",
+        );
+        // A desktop entry that claims the class still wins.
+        write(
+            &apps,
+            "rally.desktop",
+            "Name=art of rally\nStartupWMClass=steam_app_550320\n",
+        );
+
+        let names = AppNames::from_dirs(&[apps]).with_steam_roots(vec![steam]);
+        assert_eq!(names.name("steam_app_774361"), "Blasphemous");
+        assert_eq!(names.name("steam_app_550320"), "art of rally");
+        // Uninstalled games keep their class.
+        assert_eq!(names.name("steam_app_1"), "steam_app_1");
     }
 }
