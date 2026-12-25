@@ -195,6 +195,6 @@ mod tests {
             strings(r#"	"path"		"C:\\Games \"x\""  "#),
             ["path", r#"C:\Games "x""#]
         );
-        assert!(strings("{").is_empty());
+        assert_eq!(strings("{"), Vec::<String>::new());
     }
 }

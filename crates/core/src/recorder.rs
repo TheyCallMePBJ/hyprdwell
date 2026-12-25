@@ -873,7 +873,7 @@ mod tests {
         h.snap("10:00", snapshot(None, "DP-4"));
         h.beat("10:00:30");
         h.stop("10:01");
-        assert!(h.rows().is_empty());
+        assert_eq!(h.rows(), Vec::<String>::new());
     }
 
     #[test]

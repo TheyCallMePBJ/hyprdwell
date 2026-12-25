@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn empty_range() {
         let s = summarize(&[iv(0, 50, "kitty")], 100, 200);
-        assert!(s.apps.is_empty());
+        assert_eq!(s.apps, Vec::<AppTotal>::new());
         assert_eq!(s.total_ms, 0);
     }
 }

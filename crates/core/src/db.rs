@@ -584,7 +584,7 @@ mod tests {
             ])
             .unwrap_err();
         assert!(matches!(err, Error::UnknownKey(Key(7))), "{err}");
-        assert!(rows(&writer.conn).is_empty());
+        assert_eq!(rows(&writer.conn), Vec::<Row>::new());
         // The rolled-back insert must not be remembered either.
         let err = writer
             .apply(&[Op::Extend {
