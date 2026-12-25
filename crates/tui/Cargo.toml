@@ -11,6 +11,7 @@ hyprdwell-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 jiff.workspace = true
+ratatui.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -6,8 +6,9 @@ for how long. A terminal UI shows where your time went.
 
 Everything stays local: one SQLite file, no network, no telemetry.
 
-> **Status:** early development. The daemon records focus time to SQLite, but
-> there's no way to view it yet. See the [roadmap](#roadmap).
+> **Status:** early development. The daemon records focus time and `hyprdwell`
+> shows it day by day, but idle time isn't detected yet, so totals include
+> time away from the keyboard. See the [roadmap](#roadmap).
 
 ## Why
 
@@ -27,7 +28,7 @@ almost nothing. No polling.
 - **Privacy controls**: private and incognito browser windows never have
   their titles stored; you can also turn titles off entirely, or strip them
   for specific apps
-- **Scriptable**: `hyprdwell summary --today --json` for status bars, plus
+- **Scriptable**: `hyprdwell summary --json` for status bars, plus
   CSV/JSON export
 
 ## How it works
@@ -66,6 +67,13 @@ run this at Hyprland startup:
 
 ```bash
 systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+```
+
+## Usage
+
+```bash
+hyprdwell                     # dashboard: ←/→ to change day, q to quit
+hyprdwell summary             # today's time per app (--yesterday, --json)
 ```
 
 ### Popup keybind (optional)

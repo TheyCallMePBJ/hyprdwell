@@ -21,6 +21,20 @@ pub struct Summary {
     pub apps: Vec<AppTotal>,
 }
 
+impl Summary {
+    /// Splits the apps into those worth listing and a tail of brief ones to
+    /// show as a single "N more" line: apps under `below_ms`, unless that
+    /// would fold everything, or just one app.
+    #[must_use]
+    pub fn split_brief(&self, below_ms: i64) -> (&[AppTotal], &[AppTotal]) {
+        let listed = self.apps.partition_point(|a| a.ms >= below_ms);
+        match self.apps.split_at(listed) {
+            (listed, rest) if !listed.is_empty() && rest.len() >= 2 => (listed, rest),
+            _ => (&self.apps, &[]),
+        }
+    }
+}
+
 /// Sums `intervals` per app, counting only the part inside the range.
 #[must_use]
 pub fn summarize(intervals: &[Interval], start_ms: i64, end_ms: i64) -> Summary {
@@ -91,6 +105,23 @@ mod tests {
         let s = summarize(&[iv(90, 130, "kitty"), iv(130, 300, "zen")], 100, 200);
         assert_eq!(totals(&s), [("zen", 70), ("kitty", 30)]);
         assert_eq!(s.total_ms, 100);
+    }
+
+    #[test]
+    fn split_brief_folds_only_a_real_tail() {
+        let s = summarize(
+            &[iv(0, 100, "zen"), iv(100, 105, "a"), iv(105, 108, "b")],
+            0,
+            1000,
+        );
+        let (listed, rest) = s.split_brief(50);
+        assert_eq!((listed.len(), rest.len()), (1, 2));
+        // One brief app isn't worth a "1 more" line.
+        let s = summarize(&[iv(0, 100, "zen"), iv(100, 105, "a")], 0, 1000);
+        assert_eq!(s.split_brief(50).1.len(), 0);
+        // Nor is folding everything.
+        let s = summarize(&[iv(0, 5, "a"), iv(5, 8, "b")], 0, 1000);
+        assert_eq!(s.split_brief(50).1.len(), 0);
     }
 
     #[test]
