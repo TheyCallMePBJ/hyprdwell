@@ -1,13 +1,11 @@
 [Unit]
 Description=hyprdwell screen-time recorder for Hyprland
-PartOf=graphical-session.target
-After=graphical-session.target
+Documentation=https://github.com/TheyCallMePBJ/hyprdwell
 
 [Service]
 Type=exec
-# Packaged installs put the binary in /usr/bin. For `cargo install`, override with
-#   systemctl --user edit hyprdwelld.service
-# and set ExecStart=%h/.cargo/bin/hyprdwelld (clear it first with an empty ExecStart=).
+# Packaged installs put the binary in /usr/bin; for `cargo install`, use
+# %h/.cargo/bin/hyprdwelld instead (see the README).
 ExecStart=/usr/bin/hyprdwelld
 Restart=on-failure
 RestartSec=5
@@ -15,4 +13,6 @@ RestartSec=5
 RestartPreventExitStatus=2
 
 [Install]
-WantedBy=graphical-session.target
+# Not graphical-session.target: plain Hyprland, without uwsm, never starts it.
+# The daemon waits for Hyprland by itself and follows it across restarts.
+WantedBy=default.target
