@@ -24,6 +24,8 @@ thiserror = "2"
 tokio = { version = "1.54", features = ["rt", "macros", "net", "io-util", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -7,9 +7,9 @@
 //!
 //! The recorder mirrors Hyprland's windows (address → class, title,
 //! workspace), the focused window and the focused monitor. After every input
-//! it derives the [`Focus`]: what would be recorded right now. Whenever that
-//! changes, the current *segment* ends and a new one starts. A segment with no
-//! focus (nothing focused) is never written.
+//! it derives the [`Focus`]: what would be recorded right now. Whenever that,
+//! or whether the user is idle, changes, the current *segment* ends and a new
+//! one starts. A segment with no focus (nothing focused) is never written.
 //!
 //! An interval's workspace is that of the focused *window*, looked up in the
 //! window map. It isn't the "active workspace" from `workspacev2`, because
@@ -31,24 +31,39 @@
 //! A young segment is never written, so amending it needs no database
 //! operation.
 //!
+//! # Idle
+//!
+//! The compositor reports idleness only once the idle timeout has passed, as
+//! [`Input::Idle`] carrying when the user actually stopped. By then that time
+//! has been written as active, possibly split over several rows by title
+//! changes, so the recorder rewrites it: rows that started before the idle
+//! moment are trimmed back to it and continue as idle copies, rows that
+//! started after it are marked idle. To make that possible it remembers the
+//! last [`RECENT_ROWS`] rows it wrote. Idle time is still recorded, with
+//! `idle` set, until [`Input::Active`].
+//!
 //! # Heartbeat and gaps
 //!
 //! [`Input::Heartbeat`] (every [`HEARTBEAT_MS`]) writes the open interval's
 //! progress, so a crash loses at most one heartbeat of time. If inputs stop
 //! for longer than [`Config::max_gap_ms`] (suspend, a stalled daemon), the
 //! open interval ends at the last sign of life and a new one starts, so the
-//! gap isn't counted. Proper sleep and idle handling is milestone 3.
+//! gap isn't counted.
 //!
 //! Wall-clock time can jump backwards (NTP); input times are clamped so they
 //! never decrease, and no interval ever ends before it starts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::hyprland::{ActiveWindow, Event, Snapshot, WindowAddress};
 use crate::privacy;
 
 /// How often the daemon should send [`Input::Heartbeat`].
 pub const HEARTBEAT_MS: i64 = 30_000;
+
+/// How many of its most recently inserted rows the recorder may still change.
+/// A database writer must be able to find at least this many by [`Key`].
+pub const RECENT_ROWS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -84,6 +99,8 @@ pub struct Interval {
     pub start_ms: i64,
     pub end_ms: i64,
     pub focus: Focus,
+    /// The user was away: the window had focus but nobody was using it.
+    pub idle: bool,
 }
 
 /// Identifies a row across [`Op`]s. Assigned by the recorder; the writer maps
@@ -98,6 +115,10 @@ pub enum Op {
     Insert { key: Key, interval: Interval },
     /// Move an existing row's end forward.
     Extend { key: Key, end_ms: i64 },
+    /// Move an existing row's end back: the rest turned out to be idle.
+    Trim { key: Key, end_ms: i64 },
+    /// The whole row turned out to be idle.
+    MarkIdle { key: Key },
 }
 
 #[derive(Debug, Clone)]
@@ -105,11 +126,18 @@ pub enum Input {
     /// Full window and focus state, after connecting to Hyprland.
     Snapshot(Snapshot),
     Event(Event),
+    /// The user has been idle since `since_ms`: the moment of their last
+    /// input, not when this was reported.
+    Idle {
+        since_ms: i64,
+    },
+    /// The user is back.
+    Active,
     /// Periodic tick, see [`HEARTBEAT_MS`].
     Heartbeat,
     /// Recording stops: shutdown, or the connection to Hyprland was lost.
-    /// Ends the open interval and forgets the window model; the next
-    /// [`Input::Snapshot`] starts afresh.
+    /// Ends the open interval and forgets the window model and idle state;
+    /// the next [`Input::Snapshot`] starts afresh.
     Stop,
 }
 
@@ -123,15 +151,17 @@ struct Window {
 #[derive(Debug, Clone)]
 struct Segment {
     focus: Option<Focus>,
+    idle: bool,
     start_ms: i64,
     /// Set once the segment has been written to the database.
     key: Option<Key>,
 }
 
 impl Segment {
-    fn new(focus: Option<Focus>, start_ms: i64) -> Self {
+    fn new(focus: Option<Focus>, idle: bool, start_ms: i64) -> Self {
         Self {
             focus,
+            idle,
             start_ms,
             key: None,
         }
@@ -144,6 +174,88 @@ struct Ended {
     end_ms: i64,
 }
 
+/// What the recorder has written: key allocation and a mirror of the last
+/// [`RECENT_ROWS`] rows as they are in the database.
+#[derive(Debug, Default)]
+struct Rows {
+    next_key: u64,
+    recent: VecDeque<(Key, Interval)>,
+}
+
+impl Rows {
+    /// Writes `segment` up to `end_ms`: inserts it the first time, extends it
+    /// after that. Unfocused and zero-length segments aren't written.
+    fn write(&mut self, segment: &mut Segment, end_ms: i64) -> Option<Op> {
+        let focus = segment.focus.as_ref()?;
+        if let Some(key) = segment.key {
+            if let Some((_, row)) = self.recent.iter_mut().find(|(k, _)| *k == key) {
+                row.end_ms = end_ms;
+            }
+            return Some(Op::Extend { key, end_ms });
+        }
+        if end_ms <= segment.start_ms {
+            return None;
+        }
+        let (key, op) = self.insert(Interval {
+            start_ms: segment.start_ms,
+            end_ms,
+            focus: focus.clone(),
+            idle: segment.idle,
+        });
+        segment.key = Some(key);
+        Some(op)
+    }
+
+    fn insert(&mut self, interval: Interval) -> (Key, Op) {
+        let key = Key(self.next_key);
+        self.next_key += 1;
+        if self.recent.len() == RECENT_ROWS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((key, interval.clone()));
+        (key, Op::Insert { key, interval })
+    }
+
+    /// Rewrites the rows written past `since` as idle. Returns, for each row
+    /// that was split, its key and the key of its new idle remainder.
+    fn idle_since(&mut self, since: i64, ops: &mut Vec<Op>) -> Vec<(Key, Key)> {
+        let mut remainders = Vec::new();
+        for (key, row) in &mut self.recent {
+            if row.idle || row.end_ms <= since {
+                continue;
+            }
+            if row.start_ms >= since {
+                row.idle = true;
+                ops.push(Op::MarkIdle { key: *key });
+            } else {
+                let remainder = Interval {
+                    start_ms: since,
+                    idle: true,
+                    ..row.clone()
+                };
+                row.end_ms = since;
+                ops.push(Op::Trim {
+                    key: *key,
+                    end_ms: since,
+                });
+                remainders.push((*key, remainder));
+            }
+        }
+        remainders
+            .into_iter()
+            .map(|(old, remainder)| {
+                let (new, op) = self.insert(remainder);
+                ops.push(op);
+                (old, new)
+            })
+            .collect()
+    }
+
+    fn get(&self, key: Key) -> Option<&Interval> {
+        self.recent.iter().find(|(k, _)| *k == key).map(|(_, r)| r)
+    }
+}
+
 #[derive(Debug)]
 pub struct Recorder {
     config: Config,
@@ -152,12 +264,13 @@ pub struct Recorder {
     monitor: Option<String>,
     /// From `activewindow`, waiting for the `activewindowv2` that names its window.
     pending: Option<ActiveWindow>,
+    idle: bool,
     /// `None` before the first input and after [`Input::Stop`].
     segment: Option<Segment>,
     /// The segment that ended most recently, for merging quick detours back.
     last_ended: Option<Ended>,
     last_ms: Option<i64>,
-    next_key: u64,
+    rows: Rows,
 }
 
 impl Recorder {
@@ -169,10 +282,11 @@ impl Recorder {
             focused: None,
             monitor: None,
             pending: None,
+            idle: false,
             segment: None,
             last_ended: None,
             last_ms: None,
-            next_key: 0,
+            rows: Rows::default(),
         }
     }
 
@@ -188,10 +302,10 @@ impl Recorder {
         {
             // Nothing arrived for too long: end at the last sign of life and
             // resume now, without merging across the gap.
-            let focus = segment.focus.clone();
+            let (focus, idle) = (segment.focus.clone(), segment.idle);
             self.end_segment(segment, last, &mut ops);
             self.last_ended = None;
-            self.segment = Some(Segment::new(focus, now));
+            self.segment = Some(Segment::new(focus, idle, now));
         }
         self.last_ms = Some(now);
 
@@ -204,6 +318,11 @@ impl Recorder {
                 self.apply(event);
                 self.refocus(now, &mut ops);
             }
+            Input::Idle { since_ms } => self.go_idle(since_ms.min(now), &mut ops),
+            Input::Active => {
+                self.idle = false;
+                self.refocus(now, &mut ops);
+            }
             Input::Heartbeat => self.heartbeat(now, &mut ops),
             Input::Stop => {
                 if let Some(segment) = self.segment.take() {
@@ -214,6 +333,9 @@ impl Recorder {
                 self.focused = None;
                 self.monitor = None;
                 self.pending = None;
+                self.idle = false;
+                // What's written is final.
+                self.rows.recent.clear();
             }
         }
         ops
@@ -226,8 +348,9 @@ impl Recorder {
     /// counted twice.
     pub fn resync(&mut self) {
         self.last_ended = None;
+        self.rows.recent.clear();
         if let (Some(segment), Some(now)) = (&mut self.segment, self.last_ms) {
-            *segment = Segment::new(segment.focus.take(), now);
+            *segment = Segment::new(segment.focus.take(), segment.idle, now);
         }
     }
 
@@ -318,29 +441,63 @@ impl Recorder {
         })
     }
 
-    /// Reconciles the open segment with the current focus.
+    /// Reconciles the open segment with the current focus and idle state.
     fn refocus(&mut self, now: i64, ops: &mut Vec<Op>) {
-        let focus = self.current_focus();
+        let (focus, idle) = (self.current_focus(), self.idle);
         let Some(mut segment) = self.segment.take() else {
-            self.segment = Some(Segment::new(focus, now));
+            self.segment = Some(Segment::new(focus, idle, now));
             return;
         };
 
-        if segment.focus == focus {
+        if segment.focus == focus && segment.idle == idle {
             // Unchanged.
         } else if segment.key.is_none() && now - segment.start_ms < self.config.settle_ms {
             segment.focus = focus;
+            segment.idle = idle;
             if let Some(prev) = self.last_ended.take_if(|prev| {
-                prev.end_ms == segment.start_ms && prev.segment.focus == segment.focus
+                prev.end_ms == segment.start_ms
+                    && prev.segment.focus == segment.focus
+                    && prev.segment.idle == segment.idle
             }) {
                 // A → B → A within the settle time: continue A's row.
                 segment = prev.segment;
             }
         } else {
             self.end_segment(segment, now, ops);
-            segment = Segment::new(focus, now);
+            segment = Segment::new(focus, idle, now);
         }
         self.segment = Some(segment);
+    }
+
+    /// The user went idle at `since`: everything recorded after that becomes
+    /// idle, and so does the open segment.
+    fn go_idle(&mut self, since: i64, ops: &mut Vec<Op>) {
+        if self.idle {
+            return;
+        }
+        self.idle = true;
+        self.last_ended = None;
+        let split = self.rows.idle_since(since, ops);
+        let Some(segment) = &mut self.segment else {
+            return;
+        };
+        if let Some(key) = segment.key {
+            if let Some(&(_, remainder)) = split.iter().find(|(old, _)| *old == key) {
+                // Its row was cut at `since`; carry on with the idle part.
+                segment.key = Some(remainder);
+                segment.start_ms = since;
+            } else if self.rows.get(key).is_some_and(|row| row.idle) {
+                // Its row started after `since` and is idle as a whole.
+            } else {
+                // Written only up to `since` or earlier: active until then.
+                ops.extend(self.rows.write(segment, since));
+                *segment = Segment::new(segment.focus.take(), true, since);
+            }
+        } else if segment.start_ms < since {
+            ops.extend(self.rows.write(segment, since));
+            *segment = Segment::new(segment.focus.take(), true, since);
+        }
+        segment.idle = true;
     }
 
     fn heartbeat(&mut self, now: i64, ops: &mut Vec<Op>) {
@@ -349,37 +506,14 @@ impl Recorder {
         };
         // Settling segments may still be amended, so they must not be written.
         if now - segment.start_ms >= self.config.settle_ms {
-            ops.extend(write(&mut self.next_key, segment, now));
+            ops.extend(self.rows.write(segment, now));
         }
     }
 
     fn end_segment(&mut self, mut segment: Segment, end_ms: i64, ops: &mut Vec<Op>) {
-        ops.extend(write(&mut self.next_key, &mut segment, end_ms));
+        ops.extend(self.rows.write(&mut segment, end_ms));
         self.last_ended = Some(Ended { segment, end_ms });
     }
-}
-
-/// Writes `segment` up to `end_ms`: inserts it the first time, extends it
-/// after that. Unfocused and zero-length segments aren't written.
-fn write(next_key: &mut u64, segment: &mut Segment, end_ms: i64) -> Option<Op> {
-    let focus = segment.focus.as_ref()?;
-    if let Some(key) = segment.key {
-        return Some(Op::Extend { key, end_ms });
-    }
-    if end_ms <= segment.start_ms {
-        return None;
-    }
-    let key = Key(*next_key);
-    *next_key += 1;
-    segment.key = Some(key);
-    Some(Op::Insert {
-        key,
-        interval: Interval {
-            start_ms: segment.start_ms,
-            end_ms,
-            focus: focus.clone(),
-        },
-    })
 }
 
 #[cfg(test)]
@@ -476,7 +610,7 @@ mod tests {
             match input {
                 Input::Snapshot(_) | Input::Heartbeat => self.next_beat = Some(at + HEARTBEAT_MS),
                 Input::Stop => self.next_beat = None,
-                Input::Event(_) => {}
+                Input::Event(_) | Input::Idle { .. } | Input::Active => {}
             }
             self.handle(at, input)
         }
@@ -499,6 +633,17 @@ mod tests {
                         let row = self.rows.get_mut(key).expect("extend of unknown key");
                         assert!(*end_ms >= row.end_ms, "row shrank: {op:?}");
                         row.end_ms = *end_ms;
+                    }
+                    Op::Trim { key, end_ms } => {
+                        let row = self.rows.get_mut(key).expect("trim of unknown key");
+                        assert!(*end_ms < row.end_ms, "trim didn't shrink: {op:?}");
+                        assert!(*end_ms > row.start_ms, "trimmed to nothing: {op:?}");
+                        row.end_ms = *end_ms;
+                    }
+                    Op::MarkIdle { key } => {
+                        let row = self.rows.get_mut(key).expect("mark of unknown key");
+                        assert!(!row.idle, "already idle: {op:?}");
+                        row.idle = true;
                     }
                 }
             }
@@ -530,15 +675,24 @@ mod tests {
             self.feed(at, Input::Stop)
         }
 
-        /// Rows as `start-end class "title" @workspace` (`<no title>` when
-        /// withheld), in time order.
+        /// The compositor reports at `at` that the user stopped at `since`.
+        fn idle(&mut self, at: &str, since: &str) -> Vec<Op> {
+            self.feed(at, Input::Idle { since_ms: t(since) })
+        }
+
+        fn active(&mut self, at: &str) -> Vec<Op> {
+            self.feed(at, Input::Active)
+        }
+
+        /// Rows as `start-end class "title" @workspace [idle]` (`<no title>`
+        /// when withheld), in time order.
         fn rows(&self) -> Vec<String> {
             let mut rows: Vec<_> = self.rows.values().collect();
             rows.sort_by_key(|r| r.start_ms);
             rows.iter()
                 .map(|r| {
                     format!(
-                        "{}-{} {} {} @{}",
+                        "{}-{} {} {} @{}{}",
                         fmt_t(r.start_ms),
                         fmt_t(r.end_ms),
                         r.focus.class,
@@ -547,6 +701,7 @@ mod tests {
                             .as_ref()
                             .map_or("<no title>".into(), |t| format!("{t:?}")),
                         r.focus.workspace.as_deref().unwrap_or("?"),
+                        if r.idle { " idle" } else { "" },
                     )
                 })
                 .collect()
@@ -871,6 +1026,166 @@ mod tests {
             [
                 r#"10:00:00-10:01:00 kitty "tmux" @1"#,
                 "10:01:00-10:03:00 app.zen_browser.zen <no title> @2",
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_starts_when_the_user_stopped_not_when_reported() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        // Three minutes after the last input; heartbeats wrote them as active.
+        h.idle("10:08", "10:05");
+        h.active("10:20");
+        h.stop("10:21");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:05:00 kitty "tmux" @1"#,
+                r#"10:05:00-10:20:00 kitty "tmux" @1 idle"#,
+                r#"10:20:00-10:21:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_written_during_the_timeout_become_idle() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        // The terminal keeps changing its title after the user walked away.
+        h.ev(
+            "10:06",
+            "windowtitlev2>>a,make\nactivewindow>>kitty,make\nactivewindowv2>>a",
+        );
+        h.ev(
+            "10:07",
+            "windowtitlev2>>a,done\nactivewindow>>kitty,done\nactivewindowv2>>a",
+        );
+        h.idle("10:08", "10:05");
+        h.active("10:10");
+        h.stop("10:11");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:05:00 kitty "tmux" @1"#,
+                r#"10:05:00-10:06:00 kitty "tmux" @1 idle"#,
+                r#"10:06:00-10:07:00 kitty "make" @1 idle"#,
+                r#"10:07:00-10:10:00 kitty "done" @1 idle"#,
+                r#"10:10:00-10:11:00 kitty "done" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn focus_changes_while_idle_are_idle() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:05", "10:02");
+        // A window steals focus while nobody is there.
+        h.ev("10:06", &focus(B));
+        h.active("10:07");
+        h.stop("10:08");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:02:00-10:06:00 kitty "tmux" @1 idle"#,
+                r#"10:06:00-10:07:00 firefox "Docs" @2 idle"#,
+                r#"10:07:00-10:08:00 firefox "Docs" @2"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_after_the_last_heartbeat_extends_to_it() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        // Short timeout: the last write (10:05:00) is before the idle start.
+        h.idle("10:05:10", "10:05:05");
+        h.active("10:06");
+        h.stop("10:07");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:05:05 kitty "tmux" @1"#,
+                r#"10:05:05-10:06:00 kitty "tmux" @1 idle"#,
+                r#"10:06:00-10:07:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_from_before_recording_started_covers_everything() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:00:40", "09:58");
+        h.active("10:02");
+        h.stop("10:03");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1 idle"#,
+                r#"10:02:00-10:03:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn brief_activity_while_idle_still_counts() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:05", "10:02");
+        h.active("10:10");
+        h.idle("10:10:20", "10:10:10");
+        h.active("10:15");
+        h.stop("10:16");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:02:00-10:10:00 kitty "tmux" @1 idle"#,
+                r#"10:10:00-10:10:10 kitty "tmux" @1"#,
+                r#"10:10:10-10:15:00 kitty "tmux" @1 idle"#,
+                r#"10:15:00-10:16:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn sleeping_while_idle_is_not_recorded() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:05", "10:02");
+        h.suspend();
+        h.beat("11:00");
+        h.active("11:00:05");
+        h.stop("11:01");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:02:00-10:05:00 kitty "tmux" @1 idle"#,
+                r#"11:00:00-11:00:05 kitty "tmux" @1 idle"#,
+                r#"11:00:05-11:01:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn reconnecting_forgets_idleness() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:05", "10:02");
+        h.stop("10:06");
+        // A new compositor connection starts out active.
+        h.snap("10:07", snapshot(Some(A), "DP-4"));
+        h.stop("10:08");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:02:00-10:06:00 kitty "tmux" @1 idle"#,
+                r#"10:07:00-10:08:00 kitty "tmux" @1"#,
             ]
         );
     }

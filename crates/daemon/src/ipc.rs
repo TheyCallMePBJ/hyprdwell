@@ -19,6 +19,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Instance {
     pub signature: String,
     pub dir: PathBuf,
+    /// The instance's Wayland socket, from `hyprland.lock`.
+    pub wayland_socket: Option<PathBuf>,
 }
 
 impl Instance {
@@ -37,9 +39,15 @@ impl Instance {
         let env_display = env::var("WAYLAND_DISPLAY").ok();
         let chosen = choose(&candidates, env_sig.as_deref(), env_display.as_deref())
             .ok_or_else(|| anyhow!("no running Hyprland instance in {}", hypr_dir.display()))?;
+        let wayland_socket = chosen
+            .wayland_display
+            .as_ref()
+            .or(env_display.as_ref())
+            .map(|display| Path::new(&runtime).join(display));
         Ok(Self {
             signature: chosen.signature.clone(),
             dir: chosen.dir.clone(),
+            wayland_socket,
         })
     }
 

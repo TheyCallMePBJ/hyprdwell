@@ -1,11 +1,13 @@
 //! `hyprdwelld`: the background recorder.
 //!
-//! Attaches to Hyprland, feeds the snapshot, events and a heartbeat into the
-//! [`Recorder`], writes the resulting intervals to SQLite, and keeps
-//! reconnecting across Hyprland restarts.
+//! Attaches to Hyprland, feeds the snapshot, events, idle changes and a
+//! heartbeat into the [`Recorder`], writes the resulting intervals to SQLite,
+//! and keeps reconnecting across Hyprland restarts.
 //!
-//! `HYPRDWELL_DB` overrides the database path, e.g. for testing.
+//! For testing, `HYPRDWELL_DB` overrides the database path and
+//! `HYPRDWELL_IDLE_SECS` the idle timeout.
 
+mod idle;
 mod ipc;
 
 use std::future::Future;
@@ -27,18 +29,21 @@ use crate::ipc::Instance;
 /// `RestartPreventExitStatus=` matches it.
 const EXIT_NO_RESTART: u8 = 2;
 
+/// How long without input before the user counts as away.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     init_logging();
     info!(version = env!("CARGO_PKG_VERSION"), "hyprdwelld starting");
-    let writer = match open_database() {
-        Ok(writer) => writer,
+    let (writer, idle_timeout) = match open_database().and_then(|w| Ok((w, idle_timeout()?))) {
+        Ok(setup) => setup,
         Err(e) => {
             error!("{e:#}");
             return ExitCode::from(EXIT_NO_RESTART);
         }
     };
-    match run(writer).await {
+    match run(writer, idle_timeout).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
@@ -57,7 +62,18 @@ fn open_database() -> Result<Writer> {
     Ok(writer)
 }
 
-async fn run(writer: Writer) -> Result<()> {
+fn idle_timeout() -> Result<Duration> {
+    let Some(secs) = std::env::var_os("HYPRDWELL_IDLE_SECS") else {
+        return Ok(IDLE_TIMEOUT);
+    };
+    let secs = secs
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .context("HYPRDWELL_IDLE_SECS must be a number of seconds")?;
+    Ok(Duration::from_secs(secs))
+}
+
+async fn run(writer: Writer, idle_timeout: Duration) -> Result<()> {
     let mut shutdown = std::pin::pin!(shutdown_signal()?);
     let mut recording = Recording::new(writer);
     let mut backoff = Backoff::new();
@@ -72,7 +88,7 @@ async fn run(writer: Writer) -> Result<()> {
                 let connected_at = Instant::now();
                 let shutting_down = tokio::select! {
                     () = &mut shutdown => true,
-                    res = listen(&instance, &mut recording) => {
+                    res = listen(&instance, idle_timeout, &mut recording) => {
                         match res {
                             Ok(()) => warn!("event socket closed (Hyprland exited or restarted?)"),
                             Err(e) => warn!("lost Hyprland connection: {e:#}"),
@@ -113,7 +129,11 @@ async fn run(writer: Writer) -> Result<()> {
     Ok(())
 }
 
-async fn listen(instance: &Instance, recording: &mut Recording) -> Result<()> {
+async fn listen(
+    instance: &Instance,
+    idle_timeout: Duration,
+    recording: &mut Recording,
+) -> Result<()> {
     // Connect to the event socket *before* taking the snapshot: an event that
     // lands in between is then buffered rather than missed. Replaying it on top
     // of the snapshot is harmless because it describes the same state.
@@ -127,6 +147,9 @@ async fn listen(instance: &Instance, recording: &mut Recording) -> Result<()> {
         }
         Err(e) => warn!("couldn't read initial state, continuing from events: {e:#}"),
     }
+
+    let mut idle = watch_idle(instance, idle_timeout);
+    let idle_timeout_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(i64::MAX);
 
     let period = Duration::from_millis(HEARTBEAT_MS.unsigned_abs());
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -147,8 +170,51 @@ async fn listen(instance: &Instance, recording: &mut Recording) -> Result<()> {
                     Err(e) => warn!("{e}"),
                 }
             }
+            change = next_idle_change(&mut idle) => match change {
+                Ok(idle::Change::Idle) => {
+                    debug!("idle");
+                    let since_ms = now_ms().saturating_sub(idle_timeout_ms);
+                    recording.feed(Input::Idle { since_ms });
+                }
+                Ok(idle::Change::Active) => {
+                    debug!("active");
+                    recording.feed(Input::Active);
+                }
+                Err(e) => {
+                    warn!("idle detection stopped, counting all focused time: {e:#}");
+                    idle = None;
+                    recording.feed(Input::Active);
+                }
+            },
             _ = heartbeat.tick() => recording.feed(Input::Heartbeat),
         }
+    }
+}
+
+/// Starts idle detection for `instance`. Without it, everything focused
+/// counts as active, as before idle detection existed.
+fn watch_idle(instance: &Instance, timeout: Duration) -> Option<idle::Watcher> {
+    let Some(socket) = &instance.wayland_socket else {
+        warn!("Hyprland's Wayland display is unknown, idle detection unavailable");
+        return None;
+    };
+    match idle::Watcher::connect(socket, timeout) {
+        Ok(watcher) => {
+            info!(?timeout, "watching for idle");
+            Some(watcher)
+        }
+        Err(e) => {
+            warn!("idle detection unavailable, counting all focused time: {e:#}");
+            None
+        }
+    }
+}
+
+/// The next idle change, or never without a watcher.
+async fn next_idle_change(watcher: &mut Option<idle::Watcher>) -> Result<idle::Change> {
+    match watcher {
+        Some(watcher) => watcher.next().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -177,9 +243,12 @@ impl Recording {
                     title = ?interval.focus.title,
                     workspace = interval.focus.workspace.as_deref().unwrap_or("?"),
                     monitor = interval.focus.monitor.as_deref().unwrap_or("?"),
+                    idle = interval.idle,
                     "insert interval",
                 ),
                 Op::Extend { key, end_ms } => debug!(key = key.0, end_ms, "extend interval"),
+                Op::Trim { key, end_ms } => debug!(key = key.0, end_ms, "trim interval"),
+                Op::MarkIdle { key } => debug!(key = key.0, "mark interval idle"),
             }
         }
         if let Err(e) = self.writer.apply(&ops) {

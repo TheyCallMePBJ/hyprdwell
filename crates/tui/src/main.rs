@@ -223,6 +223,7 @@ mod tests {
                     workspace: None,
                     monitor: None,
                 },
+                idle: false,
             }],
             0,
             100_000,

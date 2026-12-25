@@ -51,10 +51,9 @@ const MIGRATIONS: &[&str] = &[
 #[allow(clippy::cast_possible_wrap)] // a handful of migrations
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-/// How many recently inserted rows the writer remembers. The recorder only
-/// ever extends its open row or the one it just ended (when a quick detour
-/// is merged back), so a handful is plenty.
-const RECENT_ROWS: usize = 8;
+/// How many recently inserted rows the writer remembers: all those the
+/// recorder may still change, with room to spare.
+const RECENT_ROWS: usize = 2 * crate::recorder::RECENT_ROWS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -188,15 +187,15 @@ impl Writer {
         for op in ops {
             match op {
                 Op::Insert { key, interval } => inserted.push((*key, insert(&tx, interval)?)),
-                Op::Extend { key, end_ms } => {
-                    let id = inserted
-                        .iter()
-                        .chain(self.rows.iter().rev())
-                        .find(|(k, _)| k == key)
-                        .map(|&(_, id)| id)
-                        .ok_or(Error::UnknownKey(*key))?;
+                Op::Extend { key, end_ms } | Op::Trim { key, end_ms } => {
+                    let id = row_id(&inserted, &self.rows, *key)?;
                     tx.prepare_cached("UPDATE intervals SET end_ms = ?1 WHERE id = ?2")?
                         .execute(params![end_ms, id])?;
+                }
+                Op::MarkIdle { key } => {
+                    let id = row_id(&inserted, &self.rows, *key)?;
+                    tx.prepare_cached("UPDATE intervals SET idle = 1 WHERE id = ?1")?
+                        .execute(params![id])?;
                 }
             }
         }
@@ -209,6 +208,18 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// The database id of the row the recorder calls `key`, looking first at rows
+/// inserted in the current transaction.
+fn row_id(inserted: &[(Key, i64)], recent: &VecDeque<(Key, i64)>, key: Key) -> Result<i64, Error> {
+    inserted
+        .iter()
+        .rev()
+        .chain(recent.iter().rev())
+        .find(|(k, _)| *k == key)
+        .map(|&(_, id)| id)
+        .ok_or(Error::UnknownKey(key))
 }
 
 /// Read-only handle for the CLI and TUI. Never creates, migrates or locks the
@@ -252,6 +263,7 @@ impl Reader {
                     workspace: r.get(4)?,
                     monitor: r.get(5)?,
                 },
+                idle: false,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -261,8 +273,8 @@ impl Reader {
 fn insert(tx: &Transaction<'_>, interval: &Interval) -> Result<i64, Error> {
     let f = &interval.focus;
     tx.prepare_cached(
-        "INSERT INTO intervals (start_ms, end_ms, class, title, workspace, monitor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO intervals (start_ms, end_ms, class, title, workspace, monitor, idle)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
     .execute(params![
         interval.start_ms,
@@ -270,7 +282,8 @@ fn insert(tx: &Transaction<'_>, interval: &Interval) -> Result<i64, Error> {
         f.class,
         f.title,
         f.workspace,
-        f.monitor
+        f.monitor,
+        interval.idle
     ])?;
     Ok(tx.last_insert_rowid())
 }
@@ -343,6 +356,7 @@ mod tests {
                 workspace: Some("1".into()),
                 monitor: Some("DP-1".into()),
             },
+            idle: false,
         }
     }
 
@@ -585,7 +599,8 @@ mod tests {
     fn only_recent_rows_can_be_extended() {
         let tmp = tempfile::tempdir().unwrap();
         let mut writer = Writer::open(&tmp.path().join("hyprdwell.db")).unwrap();
-        for i in 0..10_i64 {
+        let count = i64::try_from(RECENT_ROWS).unwrap() + 2;
+        for i in 0..count {
             let start = i * 1000;
             writer
                 .apply(&[Op::Insert {
@@ -594,13 +609,13 @@ mod tests {
                 }])
                 .unwrap();
         }
-        let extend = |key| {
+        let extend = |key: i64| {
             [Op::Extend {
-                key: Key(key),
-                end_ms: 9900,
+                key: Key(key.unsigned_abs()),
+                end_ms: count * 1000,
             }]
         };
-        assert!(writer.apply(&extend(9)).is_ok());
+        assert!(writer.apply(&extend(count - 1)).is_ok());
         assert!(matches!(
             writer.apply(&extend(0)),
             Err(Error::UnknownKey(Key(0)))
@@ -680,5 +695,55 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn idle_time_is_stored_but_not_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hyprdwell.db");
+        let mut writer = Writer::open(&path).unwrap();
+        // What the recorder emits when idleness turns out to have started at
+        // 1500, inside the first row, with a second row after it.
+        writer
+            .apply(&[
+                Op::Insert {
+                    key: Key(0),
+                    interval: interval(1000, 2000, "kitty"),
+                },
+                Op::Insert {
+                    key: Key(1),
+                    interval: interval(2000, 3000, "zen"),
+                },
+            ])
+            .unwrap();
+        writer
+            .apply(&[
+                Op::Trim {
+                    key: Key(0),
+                    end_ms: 1500,
+                },
+                Op::MarkIdle { key: Key(1) },
+                Op::Insert {
+                    key: Key(2),
+                    interval: Interval {
+                        idle: true,
+                        ..interval(1500, 2000, "kitty")
+                    },
+                },
+            ])
+            .unwrap();
+
+        let idle: Vec<(i64, bool)> = writer
+            .conn
+            .prepare("SELECT start_ms, idle FROM intervals ORDER BY start_ms")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(idle, [(1000, false), (1500, true), (2000, true)]);
+
+        let active = Reader::open(&path).unwrap().intervals(0, 10_000).unwrap();
+        assert_eq!(active, [interval(1000, 1500, "kitty")]);
     }
 }

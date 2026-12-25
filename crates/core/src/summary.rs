@@ -76,6 +76,7 @@ mod tests {
                 workspace: None,
                 monitor: None,
             },
+            idle: false,
         }
     }
 

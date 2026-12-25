@@ -6,9 +6,9 @@ for how long. A terminal UI shows where your time went.
 
 Everything stays local: one SQLite file, no network, no telemetry.
 
-> **Status:** early development. The daemon records focus time and `hyprdwell`
-> shows it day by day, but idle time isn't detected yet, so totals include
-> time away from the keyboard. See the [roadmap](#roadmap).
+> **Status:** early development. The daemon records focus time, leaving out
+> time away from the keyboard, and `hyprdwell` shows it day by day. See the
+> [roadmap](#roadmap).
 
 ## Why
 
