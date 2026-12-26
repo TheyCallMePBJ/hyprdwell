@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use hyprdwell_core::db::{self, Writer};
 use hyprdwell_core::hyprland::{Event, parse_event};
 use hyprdwell_core::recorder::{Config, HEARTBEAT_MS, Input, Op, Recorder};
@@ -32,8 +33,17 @@ const EXIT_NO_RESTART: u8 = 2;
 /// How long without input before the user counts as away.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Records which Hyprland window has focus, and for how long, to a local
+/// database. Meant to run as a systemd user service; view the data with
+/// `hyprdwell`.
+#[derive(Parser)]
+#[command(version)]
+struct Args {}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    // Handles --help and --version, and rejects anything else.
+    let Args {} = Args::parse();
     init_logging();
     info!(version = env!("CARGO_PKG_VERSION"), "hyprdwelld starting");
     let (writer, idle_timeout) = match open_database().and_then(|w| Ok((w, idle_timeout()?))) {
