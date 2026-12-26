@@ -94,6 +94,12 @@ Everything is in one file, `~/.local/share/hyprdwell/hyprdwell.db` (under
 `$XDG_DATA_HOME` if set). To erase your history, stop the service and delete
 it.
 
+For each stretch of focus it stores the app, the **window title**, the
+workspace, the monitor and the times. Titles can be revealing: they include
+page names, file names and chat names. Only windows with a private or
+incognito marker in their title are stored without one. The file is readable
+only by your user, but it isn't encrypted.
+
 There's no configuration yet. You go idle after 3 minutes without input,
 unless the focused window is fullscreen. Video in a normal window only keeps
 you active if the player asks Hyprland to stay awake (a Wayland idle
