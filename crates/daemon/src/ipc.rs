@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use std::{env, fs, io};
 
 use anyhow::{Context, Result, anyhow};
-use hyprdwell_core::hyprland::Snapshot;
+use hyprdwell_core::hyprland::{Snapshot, parse_active_window};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -83,6 +83,14 @@ impl Instance {
         let monitors = self.query("j/monitors").await?;
         let clients = self.query("j/clients").await?;
         Snapshot::from_replies(&active, &monitors, &clients).context("parse focus snapshot")
+    }
+
+    /// Whether the focused window is fullscreen right now. Asked for rather
+    /// than tracked from events: `fullscreen` doesn't tell fullscreen from
+    /// maximized or name its window, and isn't sent when focus moves.
+    pub async fn is_fullscreen(&self) -> Result<bool> {
+        let active = parse_active_window(&self.query("j/activewindow").await?)?;
+        Ok(active.is_some_and(|w| w.fullscreen))
     }
 
     /// Connects to the event socket.

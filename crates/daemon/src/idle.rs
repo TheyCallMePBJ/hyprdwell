@@ -1,9 +1,9 @@
 //! Idle detection with the Wayland `ext-idle-notify-v1` protocol, the one
 //! hypridle uses.
 //!
-//! The notification respects idle inhibitors, so a video player or browser
-//! that keeps the screen awake while playing also keeps you counted as
-//! active.
+//! The notification respects Wayland idle inhibitors, so a player that holds
+//! one also keeps you counted as active. Apps that inhibit over D-Bus aren't
+//! seen here; the recorder's fullscreen rule covers most of those.
 
 use std::collections::VecDeque;
 use std::io;

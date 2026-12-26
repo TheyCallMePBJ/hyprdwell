@@ -165,6 +165,9 @@ async fn listen(
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    // The window last checked for fullscreen; `None` before the first check.
+    let mut checked = None;
+
     loop {
         tokio::select! {
             line = events.next_line() => {
@@ -175,7 +178,21 @@ async fn listen(
                     Ok(Event::Other { name, .. }) => debug!(event = %name, "ignored event"),
                     Ok(event) => {
                         debug!(?event);
+                        // Title changes repeat the focused address: skip those.
+                        let recheck = match &event {
+                            Event::ActiveWindowAddress(address) => {
+                                checked.replace(*address) != Some(*address)
+                            }
+                            Event::Fullscreen(_) => true,
+                            _ => false,
+                        };
                         recording.feed(Input::Event(event));
+                        if recheck {
+                            match instance.is_fullscreen().await {
+                                Ok(on) => recording.feed(Input::Fullscreen(on)),
+                                Err(e) => debug!("couldn't check for fullscreen: {e:#}"),
+                            }
+                        }
                     }
                     Err(e) => warn!("{e}"),
                 }

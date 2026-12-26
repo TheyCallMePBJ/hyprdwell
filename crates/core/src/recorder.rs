@@ -42,6 +42,10 @@
 //! last [`RECENT_ROWS`] rows it wrote. Idle time is still recorded, with
 //! `idle` set, until [`Input::Active`].
 //!
+//! While the focused window is fullscreen ([`Input::Fullscreen`]) the user
+//! counts as active even without input: they're watching a video or playing
+//! with a controller. Idleness then starts when fullscreen ends.
+//!
 //! # Heartbeat and gaps
 //!
 //! [`Input::Heartbeat`] (every [`HEARTBEAT_MS`]) writes the open interval's
@@ -133,6 +137,8 @@ pub enum Input {
     },
     /// The user is back.
     Active,
+    /// Whether the focused window is fullscreen.
+    Fullscreen(bool),
     /// Periodic tick, see [`HEARTBEAT_MS`].
     Heartbeat,
     /// Recording stops: shutdown, or the connection to Hyprland was lost.
@@ -264,6 +270,13 @@ pub struct Recorder {
     monitor: Option<String>,
     /// From `activewindow`, waiting for the `activewindowv2` that names its window.
     pending: Option<ActiveWindow>,
+    /// No input, as reported by the compositor.
+    away: bool,
+    /// The focused window is fullscreen.
+    fullscreen: bool,
+    /// When `fullscreen` last ended; idleness can't start before that.
+    fullscreen_end_ms: Option<i64>,
+    /// What is recorded: `away` and not `fullscreen`.
     idle: bool,
     /// `None` before the first input and after [`Input::Stop`].
     segment: Option<Segment>,
@@ -282,6 +295,9 @@ impl Recorder {
             focused: None,
             monitor: None,
             pending: None,
+            away: false,
+            fullscreen: false,
+            fullscreen_end_ms: None,
             idle: false,
             segment: None,
             last_ended: None,
@@ -311,15 +327,25 @@ impl Recorder {
 
         match input {
             Input::Snapshot(snapshot) => {
+                let fullscreen = snapshot.window.as_ref().is_some_and(|w| w.fullscreen);
                 self.load(snapshot);
                 self.refocus(now, &mut ops);
+                self.set_fullscreen(fullscreen, now, &mut ops);
             }
             Input::Event(event) => {
                 self.apply(event);
                 self.refocus(now, &mut ops);
             }
-            Input::Idle { since_ms } => self.go_idle(since_ms.min(now), &mut ops),
+            Input::Idle { since_ms } => {
+                self.away = true;
+                if !self.fullscreen {
+                    let since = since_ms.max(self.fullscreen_end_ms.unwrap_or(since_ms));
+                    self.go_idle(since.min(now), &mut ops);
+                }
+            }
+            Input::Fullscreen(fullscreen) => self.set_fullscreen(fullscreen, now, &mut ops),
             Input::Active => {
+                self.away = false;
                 self.idle = false;
                 self.refocus(now, &mut ops);
             }
@@ -333,6 +359,9 @@ impl Recorder {
                 self.focused = None;
                 self.monitor = None;
                 self.pending = None;
+                self.away = false;
+                self.fullscreen = false;
+                self.fullscreen_end_ms = None;
                 self.idle = false;
                 // What's written is final.
                 self.rows.recent.clear();
@@ -467,6 +496,28 @@ impl Recorder {
             segment = Segment::new(focus, idle, now);
         }
         self.segment = Some(segment);
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool, now: i64, ops: &mut Vec<Op>) {
+        if fullscreen == self.fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        if fullscreen {
+            self.idle = false;
+            self.refocus(now, ops);
+            return;
+        }
+        // Leaving fullscreen by focusing another window is reported just after
+        // the focus change, so it ended when that window's segment started.
+        let end = match &self.segment {
+            Some(s) if s.key.is_none() && now - s.start_ms < self.config.settle_ms => s.start_ms,
+            _ => now,
+        };
+        self.fullscreen_end_ms = Some(end);
+        if self.away {
+            self.go_idle(end, ops);
+        }
     }
 
     /// The user went idle at `since`: everything recorded after that becomes
@@ -610,7 +661,7 @@ mod tests {
             match input {
                 Input::Snapshot(_) | Input::Heartbeat => self.next_beat = Some(at + HEARTBEAT_MS),
                 Input::Stop => self.next_beat = None,
-                Input::Event(_) | Input::Idle { .. } | Input::Active => {}
+                Input::Event(_) | Input::Idle { .. } | Input::Active | Input::Fullscreen(_) => {}
             }
             self.handle(at, input)
         }
@@ -682,6 +733,10 @@ mod tests {
 
         fn active(&mut self, at: &str) -> Vec<Op> {
             self.feed(at, Input::Active)
+        }
+
+        fn fullscreen(&mut self, at: &str, on: bool) -> Vec<Op> {
+            self.feed(at, Input::Fullscreen(on))
         }
 
         /// Rows as `start-end class "title" @workspace [idle]` (`<no title>`
@@ -1186,6 +1241,122 @@ mod tests {
                 r#"10:00:00-10:02:00 kitty "tmux" @1"#,
                 r#"10:02:00-10:06:00 kitty "tmux" @1 idle"#,
                 r#"10:07:00-10:08:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn fullscreen_is_never_idle() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.fullscreen("10:01", true);
+        h.idle("10:05", "10:02");
+        h.active("11:00");
+        h.stop("11:01");
+        assert_eq!(h.rows(), [r#"10:00:00-11:01:00 kitty "tmux" @1"#]);
+    }
+
+    #[test]
+    fn fullscreen_in_the_snapshot_counts() {
+        let mut h = Harness::new();
+        let mut s = snapshot(Some(A), "DP-4");
+        s.window.as_mut().unwrap().fullscreen = true;
+        h.snap("10:00", s);
+        h.idle("10:05", "10:02");
+        h.stop("10:30");
+        assert_eq!(h.rows(), [r#"10:00:00-10:30:00 kitty "tmux" @1"#]);
+    }
+
+    #[test]
+    fn idle_starts_when_fullscreen_ends() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.fullscreen("10:01", true);
+        h.idle("10:05", "10:02");
+        // The film ends and the player leaves fullscreen; nobody's there.
+        h.fullscreen("11:00:10", false);
+        h.active("11:30");
+        h.stop("11:31");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-11:00:10 kitty "tmux" @1"#,
+                r#"11:00:10-11:30:00 kitty "tmux" @1 idle"#,
+                r#"11:30:00-11:31:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_does_not_reach_back_into_fullscreen() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.fullscreen("10:01", true);
+        // Ends within the idle timeout, before idleness is reported.
+        h.fullscreen("10:04", false);
+        h.idle("10:05", "10:02");
+        h.stop("10:10");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:04:00 kitty "tmux" @1"#,
+                r#"10:04:00-10:10:00 kitty "tmux" @1 idle"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_a_fullscreen_player_leaves_no_active_sliver() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.fullscreen("10:01", true);
+        h.idle("10:05", "10:02");
+        // The player exits; the window behind it gets focus, and the daemon
+        // learns a moment later that this one isn't fullscreen.
+        h.ev("11:00", &focus(B));
+        h.fullscreen("11:00:00.020", false);
+        h.stop("11:10");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-11:00:00 kitty "tmux" @1"#,
+                r#"11:00:00-11:10:00 firefox "Docs" @2 idle"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn entering_fullscreen_ends_idleness() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.idle("10:05", "10:02");
+        h.fullscreen("10:10", true);
+        h.stop("10:20");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:02:00-10:10:00 kitty "tmux" @1 idle"#,
+                r#"10:10:00-10:20:00 kitty "tmux" @1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn reconnecting_forgets_fullscreen() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.fullscreen("10:01", true);
+        h.stop("10:02");
+        h.snap("10:03", snapshot(Some(A), "DP-4"));
+        h.idle("10:07", "10:04");
+        h.stop("10:10");
+        assert_eq!(
+            h.rows(),
+            [
+                r#"10:00:00-10:02:00 kitty "tmux" @1"#,
+                r#"10:03:00-10:04:00 kitty "tmux" @1"#,
+                r#"10:04:00-10:10:00 kitty "tmux" @1 idle"#,
             ]
         );
     }

@@ -98,6 +98,7 @@ pub enum Event {
     /// `closewindow>>ADDRESS`
     CloseWindow(WindowAddress),
     /// `fullscreen>>0|1`: the active workspace entered or left fullscreen.
+    /// Also sent for maximizing, so it only hints that something changed.
     Fullscreen(bool),
     /// Any event hyprdwell doesn't use. Kept so callers can log it.
     Other { name: String, data: String },
@@ -213,6 +214,7 @@ pub struct FocusedWindow {
     pub class: String,
     pub title: String,
     pub workspace: Workspace,
+    /// Covers the whole screen. Merely maximized windows don't count.
     pub fullscreen: bool,
 }
 
@@ -307,7 +309,7 @@ pub fn parse_active_window(json: &str) -> Result<Option<FocusedWindow>, ParseRep
         #[serde(default)]
         title: String,
         workspace: Option<Workspace>,
-        // 0 = none; non-zero values are the fullscreen mode.
+        // Bit flags: 1 = maximized, 2 = fullscreen.
         #[serde(default)]
         fullscreen: u8,
     }
@@ -321,7 +323,7 @@ pub fn parse_active_window(json: &str) -> Result<Option<FocusedWindow>, ParseRep
         class: raw.class,
         title: raw.title,
         workspace,
-        fullscreen: raw.fullscreen != 0,
+        fullscreen: raw.fullscreen & 2 != 0,
     }))
 }
 
@@ -464,6 +466,17 @@ mod tests {
             parse_event("movewindowv2>>55aeb70c6be0,x,2"),
             Err(ParseEventError::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn maximized_is_not_fullscreen() {
+        for (mode, expected) in [(0, false), (1, false), (2, true), (3, true)] {
+            let json = format!(
+                r#"{{"address":"0xa","workspace":{{"id":1,"name":"1"}},"fullscreen":{mode}}}"#
+            );
+            let window = parse_active_window(&json).unwrap().unwrap();
+            assert_eq!(window.fullscreen, expected, "mode {mode}");
+        }
     }
 
     #[test]

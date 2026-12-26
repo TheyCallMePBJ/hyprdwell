@@ -21,8 +21,8 @@ almost nothing. No polling.
 
 - **Exact focus tracking** from Hyprland's IPC events
 - **Idle-aware**: time away from the keyboard isn't counted, from the moment
-  you stopped rather than when the idle timeout ran out. A video that keeps
-  the screen awake still counts as active. Suspend is detected too.
+  you stopped rather than when the idle timeout ran out. Fullscreen videos
+  and games always count as active. Suspend is detected too.
 - **TUI dashboard**: time per app, day by day
 - **Readable names** from desktop entries, and Steam game names instead of
   `steam_app_<id>`
@@ -94,7 +94,11 @@ Everything is in one file, `~/.local/share/hyprdwell/hyprdwell.db` (under
 `$XDG_DATA_HOME` if set). To erase your history, stop the service and delete
 it.
 
-There's no configuration yet. You go idle after 3 minutes without input.
+There's no configuration yet. You go idle after 3 minutes without input,
+unless the focused window is fullscreen. Video in a normal window only keeps
+you active if the player asks Hyprland to stay awake (a Wayland idle
+inhibitor). mpv does; apps that ask over D-Bus instead, such as Jellyfin
+Desktop, don't.
 
 ## Roadmap
 
