@@ -4,6 +4,7 @@
 
 mod chart;
 mod dashboard;
+mod heatmap;
 mod range;
 
 use std::fmt::Write as _;

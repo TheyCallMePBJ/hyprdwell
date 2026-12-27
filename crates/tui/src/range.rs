@@ -166,6 +166,22 @@ impl Range {
         }
         Ok(out)
     }
+
+    /// The start of each local hour of each of `days`, 24 per day, plus the
+    /// end of the last day, as unix milliseconds. An hour skipped by a clock
+    /// change is empty, and a repeated one lasts two hours.
+    pub fn hour_boundaries(&self) -> Result<Vec<i64>> {
+        let zone = self.start.time_zone();
+        let mut out = Vec::with_capacity(self.days.len() * 24 + 1);
+        for &day in &self.days {
+            for hour in 0..24 {
+                let start = day.at(hour, 0, 0, 0).to_zoned_datetime(zone.clone())?;
+                out.push(start.timestamp().as_millisecond());
+            }
+        }
+        out.extend(self.day_boundaries()?.last());
+        Ok(out)
+    }
 }
 
 /// The first instant of `date` in the time zone of `like`.
@@ -313,5 +329,27 @@ mod tests {
         p.date = Some(date(2026, 3, 31));
         p.back(today);
         assert_eq!(p.date, Some(date(2026, 2, 28)));
+    }
+
+    #[test]
+    fn hours_across_clock_changes() {
+        let hours = |day: Date, now: &str| -> Vec<i64> {
+            let r = Range::new(Period::Day, day, &at(now)).unwrap();
+            let edges = r.hour_boundaries().unwrap();
+            assert_eq!(edges.len(), 25);
+            edges.windows(2).map(|w| (w[1] - w[0]) / 60_000).collect()
+        };
+        let mut spring = vec![60; 24];
+        spring[2] = 0; // 02:00 doesn't exist
+        assert_eq!(
+            hours(date(2026, 3, 8), "2026-03-09T12:00[America/New_York]"),
+            spring
+        );
+        let mut autumn = vec![60; 24];
+        autumn[1] = 120; // 01:00 happens twice
+        assert_eq!(
+            hours(date(2026, 11, 1), "2026-11-02T12:00[America/New_York]"),
+            autumn
+        );
     }
 }

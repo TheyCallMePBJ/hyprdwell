@@ -24,14 +24,15 @@ almost nothing. No polling.
   you stopped rather than when the idle timeout ran out. Fullscreen videos
   and games always count as active. Suspend is detected too.
 - **TUI dashboard**: time per app by day, week or month, with a chart of
-  your days
+  your days or a heatmap of your hours
 - **Readable names** from desktop entries, and Steam game names instead of
   `steam_app_<id>`
 - **Private browsing stays private**: private and incognito windows never
   have their titles stored
 - **Scriptable**: `hyprdwell summary --json` for status bars
 
-A heatmap, categories and a config file are on the [roadmap](#roadmap).
+A per-app drill-down, categories and a config file are on the
+[roadmap](#roadmap).
 
 ## How it works
 
@@ -72,6 +73,7 @@ own, waits for it if it isn't running yet, and follows it across restarts.
 
 ```bash
 hyprdwell                     # dashboard: d/w/m for day, week or month,
+                              # tab for the heatmap (week and month),
                               # ←/→ to move, t for today, q to quit
 hyprdwell summary             # today's time per app (--yesterday, --json)
 ```
@@ -111,10 +113,10 @@ Desktop, don't.
 
 - [x] **Listen**: follow Hyprland events, survive restarts, read focus at startup
 - [x] **Record**: focus intervals in SQLite, systemd service
-- [ ] **Look**: ~~`summary` command, day, week and month views~~; heatmap,
+- [ ] **Look**: ~~`summary` command, day, week and month views, heatmap~~;
   per-app drill-down
-- [ ] **Correctness**: ~~idle detection~~; exact suspend times via logind,
-  splitting at midnight and hour boundaries
+- [ ] **Correctness**: ~~idle detection, splitting at midnight and hour
+  boundaries~~; exact suspend times via logind
 - [ ] **Polish**: config file (idle timeout, categories, privacy rules),
   export, retention, AUR package
 

@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::chart::{self, Day};
+use crate::heatmap::{self, Heatmap};
 use crate::range::{Period, Position, Range};
 use crate::{FOLD_BELOW_MS, duration};
 
@@ -31,6 +32,7 @@ const PERCENT_WIDTH: usize = 4;
 
 /// Shortest inner height that has room for the day chart above the apps.
 const CHART_MIN_HEIGHT: u16 = 14;
+const HEATMAP_MIN_HEIGHT: u16 = 15;
 
 /// Opens the dashboard and runs until the user quits.
 pub fn run(reader: Reader, names: AppNames) -> Result<()> {
@@ -38,6 +40,7 @@ pub fn run(reader: Reader, names: AppNames) -> Result<()> {
         reader,
         names,
         position: Position::default(),
+        by_hour: false,
         view: View::default(),
     };
     app.reload();
@@ -48,6 +51,8 @@ struct App {
     reader: Reader,
     names: AppNames,
     position: Position,
+    /// Weeks and months show a heatmap of hours instead of a bar per day.
+    by_hour: bool,
     view: View,
 }
 
@@ -59,6 +64,8 @@ struct View {
     summary: Option<Summary>,
     /// Time per day; empty when showing a single day.
     days: Vec<Day>,
+    /// Shown instead of the chart of `days`.
+    heatmap: Option<Heatmap>,
     error: Option<String>,
 }
 
@@ -88,6 +95,9 @@ impl App {
                 KeyCode::Char('d') => self.position.period = Period::Day,
                 KeyCode::Char('w') => self.position.period = Period::Week,
                 KeyCode::Char('m') => self.position.period = Period::Month,
+                KeyCode::Tab if self.position.period != Period::Day => {
+                    self.by_hour = !self.by_hour;
+                }
                 KeyCode::Left | KeyCode::Char('h') => self.position.back(today),
                 KeyCode::Right | KeyCode::Char('l') => self.position.forward(today),
                 KeyCode::Char('t') => self.position.date = None,
@@ -128,11 +138,23 @@ impl App {
                 })
                 .collect()
         };
+        let heatmap = if self.by_hour && period != Period::Day {
+            let edges = range.hour_boundaries()?;
+            let totals = totals_between(&intervals, &edges);
+            Some(if period == Period::Week {
+                Heatmap::of_days(&range.days, &totals, &edges, end)
+            } else {
+                Heatmap::of_weekdays(&range.days, &totals)
+            })
+        } else {
+            None
+        };
         Ok(View {
             period,
             label: range.label,
             summary: Some(summarize(&intervals, start, end)),
             days,
+            heatmap,
             error: None,
         })
     }
@@ -148,11 +170,7 @@ fn render(frame: &mut Frame, view: &View, names: &AppNames) {
                 .right_aligned()
                 .reset(),
         )
-        .title_bottom(
-            Line::from(keys(view.period, area.width))
-                .dark_gray()
-                .centered(),
-        );
+        .title_bottom(Line::from(keys(view, area.width)).dark_gray().centered());
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
 
@@ -175,7 +193,12 @@ fn render(frame: &mut Frame, view: &View, names: &AppNames) {
     let head = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     frame.render_widget(Paragraph::new(lines), inner);
     let mut rest = below(inner, head);
-    if !view.days.is_empty() && inner.height >= CHART_MIN_HEIGHT {
+    if let Some(heatmap) = &view.heatmap {
+        if inner.height >= HEATMAP_MIN_HEIGHT {
+            heatmap.render(frame.buffer_mut(), rest);
+            rest = below(rest, heatmap::ROWS + 1);
+        }
+    } else if !view.days.is_empty() && inner.height >= CHART_MIN_HEIGHT {
         let bars = ((inner.height - 8) / 2).clamp(3, 8);
         let area = Rect {
             height: bars + chart::EXTRA_ROWS,
@@ -199,12 +222,18 @@ fn below(area: Rect, rows: u16) -> Rect {
 }
 
 /// Key hints that fit between the corners of a `width` wide frame.
-fn keys(period: Period, width: u16) -> String {
-    let period = period.name();
+fn keys(view: &View, width: u16) -> String {
+    let period = view.period.name();
+    let (tab, short_tab) = match (view.period, &view.heatmap) {
+        (Period::Day, _) => ("", ""),
+        (_, None) => (" · tab hours", " · tab"),
+        (_, Some(_)) => (" · tab days", " · tab"),
+    };
     [
-        format!(" d/w/m view · ←/→ {period} · t today · r refresh · q quit "),
-        format!(" d/w/m view · ←/→ {period} · t today · q quit "),
-        " d/w/m · ←/→ · t today · q quit ".into(),
+        format!(" d/w/m view{tab} · ←/→ {period} · t today · r refresh · q quit "),
+        format!(" d/w/m view{tab} · ←/→ {period} · t today · q quit "),
+        format!(" d/w/m{short_tab} · ←/→ · t today · q quit "),
+        format!(" d/w/m{short_tab} · ←/→ · q quit "),
     ]
     .into_iter()
     .find(|keys| keys.chars().count() + 2 <= usize::from(width))
@@ -466,7 +495,7 @@ mod tests {
             label: "This week, 21–27 Dec".into(),
             summary: Some(summary(&[("zen", 600 * MIN), ("kitty", 300 * MIN)])),
             days: days(&[480, 240, 0, 180, 0, 0, 0]),
-            error: None,
+            ..View::default()
         }
     }
 
@@ -491,7 +520,7 @@ mod tests {
                 "│                                                            │",
                 "│                                                            │",
                 "│                                                            │",
-                "└─── d/w/m view · ←/→ week · t today · r refresh · q quit ───┘",
+                "└─── d/w/m view · tab hours · ←/→ week · t today · q quit ───┘",
             ]
         );
     }
@@ -511,9 +540,24 @@ mod tests {
             "{rows:#?}"
         );
         assert!(
-            rows[16].contains(" d/w/m · ←/→ · t today · q quit "),
+            rows[16].contains(" d/w/m · tab · ←/→ · q quit "),
             "{rows:#?}"
         );
         assert!(screen(&week(), 20, 17)[16].contains(" q quit "));
+    }
+
+    #[test]
+    fn the_heatmap_replaces_the_day_chart() {
+        let dates: Vec<_> = week().days.iter().map(|d| d.date).collect();
+        let view = View {
+            heatmap: Some(Heatmap::of_weekdays(&dates, &[60 * MIN; 7 * 24])),
+            ..week()
+        };
+        let rows = screen(&view, 62, 17);
+        assert!(rows[4].starts_with("│ Mon ████"), "{rows:#?}");
+        assert!(rows[13].contains("zen"), "{rows:#?}");
+        assert!(rows[16].contains("tab days"), "{rows:#?}");
+        // Too low for the heatmap: the apps move up.
+        assert!(screen(&view, 62, 16)[3].contains("zen"));
     }
 }
