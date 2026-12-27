@@ -61,6 +61,28 @@ pub fn summarize(intervals: &[Interval], start_ms: i64, end_ms: i64) -> Summary 
     }
 }
 
+/// Total time in each stretch between consecutive `boundaries` (ascending),
+/// e.g. the midnights around the days of a week. Intervals that cross a
+/// boundary count towards both sides.
+#[must_use]
+pub fn totals_between(intervals: &[Interval], boundaries: &[i64]) -> Vec<i64> {
+    let mut totals = vec![0; boundaries.len().saturating_sub(1)];
+    for interval in intervals {
+        // The stretch the interval starts in, or the first one.
+        let first = boundaries
+            .partition_point(|&b| b <= interval.start_ms)
+            .saturating_sub(1);
+        for (total, edges) in totals.iter_mut().zip(boundaries.windows(2)).skip(first) {
+            if edges[0] >= interval.end_ms {
+                break;
+            }
+            let ms = interval.end_ms.min(edges[1]) - interval.start_ms.max(edges[0]);
+            *total += ms.max(0);
+        }
+    }
+    totals
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +152,21 @@ mod tests {
         let s = summarize(&[iv(0, 50, "kitty")], 100, 200);
         assert_eq!(s.apps, Vec::<AppTotal>::new());
         assert_eq!(s.total_ms, 0);
+    }
+
+    #[test]
+    fn totals_between_splits_at_boundaries() {
+        let intervals = [
+            iv(-50, 20, "before the first"),
+            iv(90, 130, "across one"),
+            iv(150, 160, "inside"),
+            iv(190, 450, "across several and past the end"),
+        ];
+        assert_eq!(
+            totals_between(&intervals, &[0, 100, 200, 300, 400]),
+            [30, 50, 100, 100]
+        );
+        assert_eq!(totals_between(&intervals, &[0]), Vec::<i64>::new());
+        assert_eq!(totals_between(&[], &[0, 1]), [0]);
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! `HYPRDWELL_DB` overrides the database path, as for the daemon.
 
+mod chart;
 mod dashboard;
 mod range;
 
@@ -16,7 +17,7 @@ use hyprdwell_core::summary::{Summary, summarize};
 use jiff::ZonedDateTime;
 use serde_json::json;
 
-use crate::range::Range;
+use crate::range::{Period, Range};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -54,7 +55,12 @@ fn main() -> Result<()> {
 
 fn summary(args: &SummaryArgs) -> Result<()> {
     let now = ZonedDateTime::now();
-    let range = Range::day(&now, u32::from(args.yesterday))?;
+    let day = if args.yesterday {
+        now.date().yesterday()?
+    } else {
+        now.date()
+    };
+    let range = Range::new(Period::Day, day, &now)?;
     let (start_ms, end_ms) = range.millis();
     let reader = open_reader()?;
     let summary = summarize(&reader.intervals(start_ms, end_ms)?, start_ms, end_ms);
@@ -212,7 +218,7 @@ mod tests {
     #[test]
     fn json_output() {
         let now: ZonedDateTime = "2026-12-22T14:30[Asia/Kolkata]".parse().unwrap();
-        let range = Range::day(&now, 0).unwrap();
+        let range = Range::new(Period::Day, now.date(), &now).unwrap();
         let summary = summarize(
             &[hyprdwell_core::recorder::Interval {
                 start_ms: 0,

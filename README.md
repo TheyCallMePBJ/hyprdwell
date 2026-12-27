@@ -7,8 +7,8 @@ for how long. A terminal UI shows where your time went.
 Everything stays local: one SQLite file, no network, no telemetry.
 
 > **Status:** early development. The daemon records focus time, leaving out
-> time away from the keyboard, and `hyprdwell` shows it day by day. See the
-> [roadmap](#roadmap).
+> time away from the keyboard, and `hyprdwell` shows it by day, week or month.
+> See the [roadmap](#roadmap).
 
 ## Why
 
@@ -23,15 +23,15 @@ almost nothing. No polling.
 - **Idle-aware**: time away from the keyboard isn't counted, from the moment
   you stopped rather than when the idle timeout ran out. Fullscreen videos
   and games always count as active. Suspend is detected too.
-- **TUI dashboard**: time per app, day by day
+- **TUI dashboard**: time per app by day, week or month, with a chart of
+  your days
 - **Readable names** from desktop entries, and Steam game names instead of
   `steam_app_<id>`
 - **Private browsing stays private**: private and incognito windows never
   have their titles stored
 - **Scriptable**: `hyprdwell summary --json` for status bars
 
-Week and month views, a heatmap, categories and a config file are on the
-[roadmap](#roadmap).
+A heatmap, categories and a config file are on the [roadmap](#roadmap).
 
 ## How it works
 
@@ -71,7 +71,8 @@ own, waits for it if it isn't running yet, and follows it across restarts.
 ## Usage
 
 ```bash
-hyprdwell                     # dashboard: ←/→ to change day, q to quit
+hyprdwell                     # dashboard: d/w/m for day, week or month,
+                              # ←/→ to move, t for today, q to quit
 hyprdwell summary             # today's time per app (--yesterday, --json)
 ```
 
@@ -110,8 +111,8 @@ Desktop, don't.
 
 - [x] **Listen**: follow Hyprland events, survive restarts, read focus at startup
 - [x] **Record**: focus intervals in SQLite, systemd service
-- [ ] **Look**: ~~`summary` command, daily dashboard~~; week and month views,
-  heatmap, per-app drill-down
+- [ ] **Look**: ~~`summary` command, day, week and month views~~; heatmap,
+  per-app drill-down
 - [ ] **Correctness**: ~~idle detection~~; exact suspend times via logind,
   splitting at midnight and hour boundaries
 - [ ] **Polish**: config file (idle timeout, categories, privacy rules),

@@ -1,4 +1,4 @@
-//! The interactive dashboard: where a day's time went, per app.
+//! The interactive dashboard: where a day's, week's or month's time went.
 //!
 //! Rendering is a pure function of [`View`] so it can be tested against
 //! ratatui's `TestBackend`; [`run`] adds the terminal and the event loop.
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use hyprdwell_core::apps::AppNames;
 use hyprdwell_core::db::Reader;
-use hyprdwell_core::summary::{Summary, summarize};
+use hyprdwell_core::summary::{Summary, summarize, totals_between};
 use jiff::ZonedDateTime;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Margin, Rect};
@@ -17,7 +17,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::range::Range;
+use crate::chart::{self, Day};
+use crate::range::{Period, Position, Range};
 use crate::{FOLD_BELOW_MS, duration};
 
 /// How often to re-read the database. The daemon writes on every focus
@@ -28,14 +29,15 @@ const REFRESH: Duration = Duration::from_secs(5);
 const DURATION_WIDTH: usize = 7;
 const PERCENT_WIDTH: usize = 4;
 
-const KEYS: &str = " ←/→ day · t today · r refresh · q quit ";
+/// Shortest inner height that has room for the day chart above the apps.
+const CHART_MIN_HEIGHT: u16 = 14;
 
 /// Opens the dashboard and runs until the user quits.
 pub fn run(reader: Reader, names: AppNames) -> Result<()> {
     let mut app = App {
         reader,
         names,
-        days_back: 0,
+        position: Position::default(),
         view: View::default(),
     };
     app.reload();
@@ -45,16 +47,18 @@ pub fn run(reader: Reader, names: AppNames) -> Result<()> {
 struct App {
     reader: Reader,
     names: AppNames,
-    /// 0 = today, 1 = yesterday, …
-    days_back: u32,
+    position: Position,
     view: View,
 }
 
 /// Everything the screen shows.
 #[derive(Default)]
 struct View {
+    period: Period,
     label: String,
     summary: Option<Summary>,
+    /// Time per day; empty when showing a single day.
+    days: Vec<Day>,
     error: Option<String>,
 }
 
@@ -75,16 +79,18 @@ impl App {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
+            let today = ZonedDateTime::now().date();
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(());
                 }
-                KeyCode::Left | KeyCode::Char('h') => self.days_back += 1,
-                KeyCode::Right | KeyCode::Char('l') => {
-                    self.days_back = self.days_back.saturating_sub(1);
-                }
-                KeyCode::Char('t') => self.days_back = 0,
+                KeyCode::Char('d') => self.position.period = Period::Day,
+                KeyCode::Char('w') => self.position.period = Period::Week,
+                KeyCode::Char('m') => self.position.period = Period::Month,
+                KeyCode::Left | KeyCode::Char('h') => self.position.back(today),
+                KeyCode::Right | KeyCode::Char('l') => self.position.forward(today),
+                KeyCode::Char('t') => self.position.date = None,
                 KeyCode::Char('r') => {}
                 _ => continue,
             }
@@ -93,24 +99,42 @@ impl App {
         }
     }
 
-    /// Re-reads the selected day. Errors are shown on screen and the last
+    /// Re-reads the selected period. Errors are shown on screen and the last
     /// good data stays, so a busy or briefly missing database isn't fatal.
     fn reload(&mut self) {
-        let result = Range::day(&ZonedDateTime::now(), self.days_back).and_then(|range| {
-            let (start, end) = range.millis();
-            let intervals = self.reader.intervals(start, end)?;
-            Ok((range.label, summarize(&intervals, start, end)))
-        });
-        match result {
-            Ok((label, summary)) => {
-                self.view = View {
-                    label,
-                    summary: Some(summary),
-                    error: None,
-                };
-            }
+        match self.load(&ZonedDateTime::now()) {
+            Ok(view) => self.view = view,
             Err(e) => self.view.error = Some(format!("{e:#}")),
         }
+    }
+
+    fn load(&self, now: &ZonedDateTime) -> Result<View> {
+        let Position { period, date } = self.position;
+        let range = Range::new(period, date.unwrap_or(now.date()), now)?;
+        let (start, end) = range.millis();
+        let intervals = self.reader.intervals(start, end)?;
+        let days = if period == Period::Day {
+            Vec::new()
+        } else {
+            let totals = totals_between(&intervals, &range.day_boundaries()?);
+            range
+                .days
+                .iter()
+                .zip(totals)
+                .map(|(&date, ms)| Day {
+                    date,
+                    ms,
+                    today: date == now.date(),
+                })
+                .collect()
+        };
+        Ok(View {
+            period,
+            label: range.label,
+            summary: Some(summarize(&intervals, start, end)),
+            days,
+            error: None,
+        })
     }
 }
 
@@ -124,7 +148,11 @@ fn render(frame: &mut Frame, view: &View, names: &AppNames) {
                 .right_aligned()
                 .reset(),
         )
-        .title_bottom(Line::from(KEYS).dark_gray().centered());
+        .title_bottom(
+            Line::from(keys(view.period, area.width))
+                .dark_gray()
+                .centered(),
+        );
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
 
@@ -132,22 +160,77 @@ fn render(frame: &mut Frame, view: &View, names: &AppNames) {
     if let Some(error) = &view.error {
         lines.push(Line::from(error.as_str()).red());
     }
-    match &view.summary {
-        None => {}
-        Some(summary) if summary.apps.is_empty() => {
-            lines.push(Line::from("Nothing recorded.").dark_gray());
-        }
-        Some(summary) => {
-            lines.push(Line::from(vec![
-                Span::from(duration(summary.total_ms)).bold(),
-                Span::from(" active"),
-            ]));
-            lines.push(Line::default());
-            let room = usize::from(inner.height).saturating_sub(lines.len());
-            lines.extend(app_lines(summary, names, inner, room));
-        }
+    let Some(summary) = &view.summary else {
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    };
+    if summary.apps.is_empty() {
+        lines.push(Line::from("Nothing recorded.").dark_gray());
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
     }
+    lines.push(headline(summary, &view.days, inner.width));
+    lines.push(Line::default());
+
+    let head = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     frame.render_widget(Paragraph::new(lines), inner);
+    let mut rest = below(inner, head);
+    if !view.days.is_empty() && inner.height >= CHART_MIN_HEIGHT {
+        let bars = ((inner.height - 8) / 2).clamp(3, 8);
+        let area = Rect {
+            height: bars + chart::EXTRA_ROWS,
+            ..rest
+        };
+        chart::render(frame.buffer_mut(), area, &view.days);
+        rest = below(rest, area.height + 1);
+    }
+    let apps = app_lines(summary, names, rest, usize::from(rest.height));
+    frame.render_widget(Paragraph::new(apps), rest);
+}
+
+/// `area` without its top `rows`.
+fn below(area: Rect, rows: u16) -> Rect {
+    let rows = rows.min(area.height);
+    Rect {
+        y: area.y + rows,
+        height: area.height - rows,
+        ..area
+    }
+}
+
+/// Key hints that fit between the corners of a `width` wide frame.
+fn keys(period: Period, width: u16) -> String {
+    let period = period.name();
+    [
+        format!(" d/w/m view · ←/→ {period} · t today · r refresh · q quit "),
+        format!(" d/w/m view · ←/→ {period} · t today · q quit "),
+        " d/w/m · ←/→ · t today · q quit ".into(),
+    ]
+    .into_iter()
+    .find(|keys| keys.chars().count() + 2 <= usize::from(width))
+    .unwrap_or_else(|| " q quit ".into())
+}
+
+/// The total, and for several days the average over those with any time, so
+/// days before hyprdwell was installed or still to come don't lower it.
+fn headline(summary: &Summary, days: &[Day], width: u16) -> Line<'static> {
+    let mut spans = vec![
+        Span::from(duration(summary.total_ms)).bold(),
+        Span::from(" active"),
+    ];
+    let used = days.iter().filter(|d| d.ms > 0).count();
+    if used > 1 {
+        let average = duration(summary.total_ms / i64::try_from(used).unwrap_or(i64::MAX));
+        let room = usize::from(width).saturating_sub(Line::from(spans.clone()).width());
+        let text = [
+            format!(" · {average} a day over {used} days"),
+            format!(" · {average} a day"),
+        ]
+        .into_iter()
+        .find(|text| text.chars().count() <= room);
+        spans.extend(text.map(|text| Span::from(text).dark_gray()));
+    }
+    Line::from(spans)
 }
 
 /// One line per app with a bar scaled to the busiest one, at most `room`
@@ -290,7 +373,7 @@ mod tests {
                 ("d", 20 * MIN),
                 ("e", 10 * MIN),
             ])),
-            error: None,
+            ..View::default()
         };
         let rows = screen(&view, 40, 7);
         assert!(rows[3].starts_with("│ a "), "{rows:#?}");
@@ -303,7 +386,7 @@ mod tests {
         let view = View {
             label: "Today".into(),
             summary: Some(summary(&[("zen", 60 * MIN)])),
-            error: None,
+            ..View::default()
         };
         let rows = screen(&view, 24, 6);
         assert_eq!(rows[3], "│ zen   1h 00m 100%    │");
@@ -315,6 +398,7 @@ mod tests {
             label: "Sun 20 Dec".into(),
             summary: Some(summary(&[])),
             error: Some("database is locked".into()),
+            ..View::default()
         };
         let rows = screen(&view, 40, 5);
         assert!(rows[1].contains("database is locked"));
@@ -340,7 +424,7 @@ mod tests {
                 ("steam", 20_000),
                 ("mpv", 10_000),
             ])),
-            error: None,
+            ..View::default()
         };
         assert_eq!(
             screen(&view, 56, 10),
@@ -354,8 +438,82 @@ mod tests {
                 "│ 2 more    ▏                                30s   0%  │",
                 "│                                                      │",
                 "│                                                      │",
-                "└─────── ←/→ day · t today · r refresh · q quit ───────┘",
+                "└ d/w/m view · ←/→ day · t today · r refresh · q quit ─┘",
             ]
         );
+    }
+
+    /// Monday 21 December 2026 on, one entry per day.
+    fn days(minutes: &[i64]) -> Vec<Day> {
+        let mut date = jiff::civil::date(2026, 12, 21);
+        minutes
+            .iter()
+            .map(|&m| {
+                let day = Day {
+                    date,
+                    ms: m * MIN,
+                    today: date.day() == 24,
+                };
+                date = date.tomorrow().unwrap();
+                day
+            })
+            .collect()
+    }
+
+    fn week() -> View {
+        View {
+            period: Period::Week,
+            label: "This week, 21–27 Dec".into(),
+            summary: Some(summary(&[("zen", 600 * MIN), ("kitty", 300 * MIN)])),
+            days: days(&[480, 240, 0, 180, 0, 0, 0]),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn renders_a_week_with_a_column_per_day() {
+        assert_eq!(
+            screen(&week(), 62, 17),
+            [
+                "┌ hyprdwell ─────────────────────────── This week, 21–27 Dec ┐",
+                "│ 15h 00m active · 5h 00m a day over 3 days                  │",
+                "│                                                            │",
+                "│ 8h 00m                                                     │",
+                "│ ████   4h 00m          3h 00m                              │",
+                "│ ████    ▄▄▄▄            ▁▁▁▁                               │",
+                "│ ████    ████            ████                               │",
+                "│ Mon 21 Tue 22  Wed 23  Thu 24  Fri 25  Sat 26  Sun 27      │",
+                "│                                                            │",
+                "│ zen    ████████████████████████████████████  10h 00m  67%  │",
+                "│ kitty  ██████████████████                     5h 00m  33%  │",
+                "│                                                            │",
+                "│                                                            │",
+                "│                                                            │",
+                "│                                                            │",
+                "│                                                            │",
+                "└─── d/w/m view · ←/→ week · t today · r refresh · q quit ───┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn low_terminals_drop_the_chart() {
+        let rows = screen(&week(), 62, 12);
+        assert!(rows[1].contains("5h 00m a day over 3 days"), "{rows:#?}");
+        assert!(rows[3].contains("zen"), "{rows:#?}");
+    }
+
+    #[test]
+    fn text_shortens_to_fit() {
+        let rows = screen(&week(), 36, 17);
+        assert!(
+            rows[1].contains("15h 00m active · 5h 00m a day  "),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[16].contains(" d/w/m · ←/→ · t today · q quit "),
+            "{rows:#?}"
+        );
+        assert!(screen(&week(), 20, 17)[16].contains(" q quit "));
     }
 }
