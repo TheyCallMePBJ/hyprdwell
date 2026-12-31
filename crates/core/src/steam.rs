@@ -30,6 +30,13 @@ pub fn app_id(class: &str) -> Option<u32> {
     class.strip_prefix("steam_app_")?.parse().ok()
 }
 
+/// Whether Proton gives this class to any game it has no app id for, such as
+/// one started outside Steam. Only their titles tell such games apart.
+#[must_use]
+pub fn is_shared_class(class: &str) -> bool {
+    matches!(class, "steam_proton" | "steam_app_0" | "steam_app_default")
+}
+
 /// Steam's data directories that exist: the native install, then the
 /// Flatpak. `~/.steam/steam` is usually a link to the first, so duplicates
 /// are dropped.

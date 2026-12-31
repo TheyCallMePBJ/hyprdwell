@@ -96,7 +96,7 @@ fn to_text(summary: &Summary, label: &str, names: &AppNames) -> String {
     let (apps, rest) = summary.split_brief(FOLD_BELOW_MS);
     let mut lines: Vec<(i64, String)> = apps
         .iter()
-        .map(|a| (a.ms, names.name(&a.class).to_owned()))
+        .map(|a| (a.ms, a.name(names).to_owned()))
         .collect();
     if !rest.is_empty() {
         let ms = rest.iter().map(|a| a.ms).sum();
@@ -123,7 +123,7 @@ fn to_json(summary: &Summary, range: &Range, names: &AppNames) -> serde_json::Va
         "total_secs": summary.total_ms / 1000,
         "apps": summary.apps.iter().map(|a| json!({
             "class": a.class,
-            "name": names.name(&a.class),
+            "name": a.name(names),
             "secs": a.ms / 1000,
         })).collect::<Vec<_>>(),
     })
@@ -167,10 +167,12 @@ mod tests {
             apps: vec![
                 AppTotal {
                     class: "app.zen_browser.zen".into(),
+                    title: None,
                     ms: 3_700_000,
                 },
                 AppTotal {
                     class: "com.mitchellh.ghostty".into(),
+                    title: None,
                     ms: 300_000,
                 },
             ],
@@ -188,6 +190,7 @@ mod tests {
     fn text_output_folds_the_long_tail() {
         let app = |class: &str, ms| AppTotal {
             class: class.into(),
+            title: None,
             ms,
         };
         let mut summary = Summary {

@@ -276,7 +276,7 @@ fn app_lines(summary: &Summary, names: &AppNames, area: Rect, room: usize) -> Ve
     };
     let mut rows: Vec<(i64, String, bool)> = listed[..fits]
         .iter()
-        .map(|a| (a.ms, names.name(&a.class).to_owned(), false))
+        .map(|a| (a.ms, a.name(names).to_owned(), false))
         .collect();
     let folded = &summary.apps[fits..];
     if !folded.is_empty() {
@@ -360,6 +360,7 @@ mod tests {
             .iter()
             .map(|&(class, ms)| AppTotal {
                 class: class.into(),
+                title: None,
                 ms,
             })
             .collect();

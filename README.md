@@ -127,7 +127,8 @@ marker in their title are always stored without it. The file is readable
 only by your user, but it isn't encrypted.
 
 Turning titles off affects new records only. To remove titles already stored,
-erase your history.
+erase your history. Games that Proton runs without a Steam id are named by
+their title, so without titles they all show as `steam_proton`.
 
 ## Roadmap
 
