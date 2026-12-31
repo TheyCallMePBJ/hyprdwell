@@ -3,12 +3,26 @@
 //! Proton gives every game window the class `steam_app_<appid>`, which no
 //! desktop entry knows. Each installed game has an `appmanifest_<appid>.acf`
 //! in its Steam library that does, and `libraryfolders.vdf` lists the
-//! libraries. Games that have been uninstalled keep their raw class.
+//! libraries.
+//!
+//! Native Linux games choose their own class, by default the file name of
+//! their executable (`artofrally.x64`). That is looked up in the folders of
+//! the installed games. Games that have been uninstalled keep their raw class.
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+
+/// An installed game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Game {
+    pub name: String,
+    /// Where it's installed, if the manifest says so.
+    pub dir: Option<PathBuf>,
+}
 
 /// The app id in a Proton window class, `steam_app_<appid>`.
 #[must_use]
@@ -43,12 +57,13 @@ pub fn roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Installed games' names by app id, from every library of every root.
+/// Installed games by app id, from every library of every root.
 #[must_use]
-pub fn game_names(roots: &[PathBuf]) -> HashMap<u32, String> {
-    let mut names = HashMap::new();
+pub fn games(roots: &[PathBuf]) -> HashMap<u32, Game> {
+    let mut games = HashMap::new();
     for library in roots.iter().flat_map(|root| libraries(root)) {
-        let Ok(entries) = fs::read_dir(library.join("steamapps")) else {
+        let steamapps = library.join("steamapps");
+        let Ok(entries) = fs::read_dir(&steamapps) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -60,15 +75,63 @@ pub fn game_names(roots: &[PathBuf]) -> HashMap<u32, String> {
             else {
                 continue;
             };
-            if let Some(name) = fs::read_to_string(entry.path())
-                .ok()
-                .and_then(|text| manifest_name(&text))
-            {
-                names.entry(id).or_insert(name);
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if let Some(name) = manifest_value(&text, "name") {
+                let dir = manifest_value(&text, "installdir")
+                    .filter(|dir| is_file_name(dir))
+                    .map(|dir| steamapps.join("common").join(dir));
+                games.entry(id).or_insert(Game { name, dir });
             }
         }
     }
-    names
+    games
+}
+
+/// Game names by the file name of the native executables directly in their
+/// folders. File names found in several games are left out.
+#[must_use]
+pub fn native_names<'a>(games: impl IntoIterator<Item = &'a Game>) -> HashMap<String, String> {
+    let mut found: HashMap<String, Option<String>> = HashMap::new();
+    for game in games {
+        let Some(entries) = game.dir.as_ref().and_then(|dir| fs::read_dir(dir).ok()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(file_name) = entry.file_name().into_string()
+                && is_native_executable(&entry.path())
+            {
+                found
+                    .entry(file_name)
+                    .and_modify(|name| *name = None)
+                    .or_insert_with(|| Some(game.name.clone()));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(file_name, name)| Some((file_name, name?)))
+        .collect()
+}
+
+/// Whether `path` is an executable ELF file. Windows games' files are often
+/// marked executable too.
+fn is_native_executable(path: &Path) -> bool {
+    let is_executable =
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let mut magic = [0; 4];
+    is_executable
+        && File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+/// Whether `name` is one plain path component, so not `..` or absolute.
+fn is_file_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// `root` and the library folders `root/steamapps/libraryfolders.vdf` lists.
@@ -89,12 +152,12 @@ fn libraries(root: &Path) -> Vec<PathBuf> {
     libraries
 }
 
-/// The game's name in an app manifest: `"AppState" { "name" "…" }`.
-fn manifest_name(text: &str) -> Option<String> {
+/// A value in an app manifest: `"AppState" { "<key>" "…" }`.
+fn manifest_value(text: &str, key: &str) -> Option<String> {
     pairs(text)
-        .find(|(depth, key, _)| *depth == 1 && key == "name")
+        .find(|(depth, k, _)| *depth == 1 && k == key)
         .map(|(_, _, value)| value)
-        .filter(|name| !name.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// The `"key" "value"` pairs of a text VDF file with their nesting depth, as
@@ -183,10 +246,59 @@ mod tests {
         write(&other.join("steamapps/appmanifest_1.acf"), "garbage");
         write(&other.join("steamapps/notes.txt"), "");
 
-        let names = game_names(&[root]);
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert_eq!(names[&774_361], "Blasphemous");
-        assert_eq!(names[&870_780], "Control Ultimate Edition");
+        let games = games(&[root]);
+        assert_eq!(games.len(), 2, "{games:?}");
+        assert_eq!(games[&774_361].name, "Blasphemous");
+        assert_eq!(games[&870_780].name, "Control Ultimate Edition");
+    }
+
+    #[test]
+    fn finds_the_install_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let steamapps = tmp.path().join("steamapps");
+        for (id, dir) in [(1, "artofrally"), (2, "../.."), (3, "/usr/bin"), (4, "")] {
+            write(
+                &steamapps.join(format!("appmanifest_{id}.acf")),
+                &format!("\"AppState\"\n{{\n\"name\" \"x\"\n\"installdir\" \"{dir}\"\n}}\n"),
+            );
+        }
+        let games = games(&[tmp.path().to_owned()]);
+        assert_eq!(games[&1].dir, Some(steamapps.join("common/artofrally")));
+        for id in [2, 3, 4] {
+            assert_eq!(games[&id].dir, None, "{id}");
+        }
+    }
+
+    #[test]
+    fn native_games_are_known_by_their_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let add = |path: &str, content: &str, mode: u32| {
+            let path = tmp.path().join(path);
+            write(&path, content);
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        add("rally/artofrally.x64", "\x7fELF…", 0o755);
+        add("rally/runner", "\x7fELF…", 0o755);
+        add("rally/libsteam.so", "\x7fELF…", 0o644);
+        add("rally/data/helper", "\x7fELF…", 0o755);
+        add("other/runner", "\x7fELF…", 0o755);
+        add("other/launcher.exe", "MZ…", 0o755);
+        add("other/empty", "", 0o755);
+        let game = |name: &str, dir: Option<&str>| Game {
+            name: name.into(),
+            dir: dir.map(|d| tmp.path().join(d)),
+        };
+        let names = native_names(&[
+            game("art of rally", Some("rally")),
+            game("Other", Some("other")),
+            game("Gone", Some("gone")),
+            game("Nowhere", None),
+        ]);
+        // `runner` could be either game.
+        assert_eq!(
+            names,
+            HashMap::from([("artofrally.x64".into(), "art of rally".into())])
+        );
     }
 
     #[test]

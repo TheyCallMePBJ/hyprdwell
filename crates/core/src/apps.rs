@@ -2,14 +2,16 @@
 //!
 //! On Wayland an app's class (its app id) is usually its desktop file id:
 //! `org.gnome.Nautilus` → `org.gnome.Nautilus.desktop` → `Name=Files`. Some
-//! apps set `StartupWMClass` in their entry instead. Steam games run through
-//! Proton are named from their Steam manifests (see [`crate::steam`]). Other
-//! classes with no matching entry are shown as they are.
+//! apps set `StartupWMClass` in their entry instead. Steam games are named from
+//! their Steam manifests (see [`crate::steam`]). Other classes with no
+//! matching entry are shown as they are.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
+
+use crate::steam::{self, Game};
 
 /// What hyprdwell needs from one desktop entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +30,13 @@ pub struct AppNames {
     ids_lower: HashMap<String, String>,
     /// Lowercase `StartupWMClass` → name.
     wm_classes: HashMap<String, String>,
-    /// Steam data directories, for games run through Proton.
+    /// Steam data directories.
     steam_roots: Vec<PathBuf>,
-    /// Steam game names by app id, read on first need: libraries can be on
-    /// slow or sleeping disks.
-    steam_games: OnceCell<HashMap<u32, String>>,
+    /// Steam games by app id, read on first need: libraries can be on slow or
+    /// sleeping disks.
+    steam_games: OnceCell<HashMap<u32, Game>>,
+    /// Native Steam games' names by executable, also read on first need.
+    steam_natives: OnceCell<HashMap<String, String>>,
 }
 
 impl AppNames {
@@ -40,7 +44,7 @@ impl AppNames {
     /// games from the local Steam install.
     #[must_use]
     pub fn load() -> Self {
-        Self::from_dirs(&application_dirs()).with_steam_roots(crate::steam::roots())
+        Self::from_dirs(&application_dirs()).with_steam_roots(steam::roots())
     }
 
     /// Also names Steam games installed under these Steam data directories.
@@ -48,6 +52,7 @@ impl AppNames {
     pub fn with_steam_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.steam_roots = roots;
         self.steam_games = OnceCell::new();
+        self.steam_natives = OnceCell::new();
         self
     }
 
@@ -99,15 +104,18 @@ impl AppNames {
         {
             return name;
         }
-        if let Some(id) = crate::steam::app_id(class)
-            && let Some(name) = self
-                .steam_games
-                .get_or_init(|| crate::steam::game_names(&self.steam_roots))
-                .get(&id)
-        {
-            return name;
+        if let Some(id) = steam::app_id(class) {
+            return self.steam_games().get(&id).map_or(class, |g| &g.name);
         }
-        class
+        self.steam_natives
+            .get_or_init(|| steam::native_names(self.steam_games().values()))
+            .get(class)
+            .map_or(class, String::as_str)
+    }
+
+    fn steam_games(&self) -> &HashMap<u32, Game> {
+        self.steam_games
+            .get_or_init(|| steam::games(&self.steam_roots))
     }
 }
 
