@@ -23,6 +23,7 @@ serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.54", features = ["rt", "macros", "net", "io-util", "time", "signal"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"

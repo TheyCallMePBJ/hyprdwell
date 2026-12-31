@@ -4,8 +4,9 @@
 //! heartbeat into the [`Recorder`], writes the resulting intervals to SQLite,
 //! and keeps reconnecting across Hyprland restarts.
 //!
-//! For testing, `HYPRDWELL_DB` overrides the database path and
-//! `HYPRDWELL_IDLE_SECS` the idle timeout.
+//! Settings come from `config.toml` (see [`hyprdwell_core::config`]), read
+//! once at startup. For testing, `HYPRDWELL_CONFIG` overrides its path and
+//! `HYPRDWELL_DB` that of the database.
 
 mod idle;
 mod ipc;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use hyprdwell_core::config::{self, Settings};
 use hyprdwell_core::db::{self, Writer};
 use hyprdwell_core::hyprland::{Event, parse_event};
 use hyprdwell_core::recorder::{Config, HEARTBEAT_MS, Input, Op, Recorder};
@@ -29,9 +31,6 @@ use crate::ipc::Instance;
 /// running, the database is from a newer version, …). The systemd unit's
 /// `RestartPreventExitStatus=` matches it.
 const EXIT_NO_RESTART: u8 = 2;
-
-/// How long without input before the user counts as away.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Records which Hyprland window has focus, and for how long, to a local
 /// database. Meant to run as a systemd user service; view the data with
@@ -46,14 +45,15 @@ async fn main() -> ExitCode {
     let Args {} = Args::parse();
     init_logging();
     info!(version = env!("CARGO_PKG_VERSION"), "hyprdwelld starting");
-    let (writer, idle_timeout) = match open_database().and_then(|w| Ok((w, idle_timeout()?))) {
+    // The settings first: with a mistake in them, nothing may be recorded.
+    let (settings, writer) = match load_settings().and_then(|s| Ok((s, open_database()?))) {
         Ok(setup) => setup,
         Err(e) => {
             error!("{e:#}");
             return ExitCode::from(EXIT_NO_RESTART);
         }
     };
-    match run(writer, idle_timeout).await {
+    match run(writer, &settings).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e:#}");
@@ -72,20 +72,25 @@ fn open_database() -> Result<Writer> {
     Ok(writer)
 }
 
-fn idle_timeout() -> Result<Duration> {
-    let Some(secs) = std::env::var_os("HYPRDWELL_IDLE_SECS") else {
-        return Ok(IDLE_TIMEOUT);
+fn load_settings() -> Result<Settings> {
+    let path = match std::env::var_os("HYPRDWELL_CONFIG") {
+        Some(path) => PathBuf::from(path),
+        None => config::default_path()?,
     };
-    let secs = secs
-        .to_str()
-        .and_then(|s| s.parse().ok())
-        .context("HYPRDWELL_IDLE_SECS must be a number of seconds")?;
-    Ok(Duration::from_secs(secs))
+    let settings = Settings::load(&path).with_context(|| format!("config {}", path.display()))?;
+    if path.exists() {
+        info!(path = %path.display(), "using config");
+    }
+    if !settings.store_titles {
+        info!("not storing window titles");
+    }
+    Ok(settings)
 }
 
-async fn run(writer: Writer, idle_timeout: Duration) -> Result<()> {
+async fn run(writer: Writer, settings: &Settings) -> Result<()> {
+    let idle_timeout = Duration::from_secs(settings.idle_timeout_secs.into());
     let mut shutdown = std::pin::pin!(shutdown_signal()?);
-    let mut recording = Recording::new(writer);
+    let mut recording = Recording::new(writer, settings);
     let mut backoff = Backoff::new();
     // Discovery fails the same way every few seconds while Hyprland is down;
     // warn once per distinct error instead of flooding the journal.
@@ -252,9 +257,16 @@ struct Recording {
 }
 
 impl Recording {
-    fn new(writer: Writer) -> Self {
+    fn new(writer: Writer, settings: &Settings) -> Self {
+        let config = Config::default();
+        let idle_timeout_ms = i64::from(settings.idle_timeout_secs) * 1000;
         Self {
-            recorder: Recorder::new(Config::default()),
+            recorder: Recorder::new(Config {
+                // Some slack, as idleness is reported a little late.
+                memory_ms: idle_timeout_ms + config.max_gap_ms,
+                store_titles: settings.store_titles,
+                ..config
+            }),
             writer,
         }
     }

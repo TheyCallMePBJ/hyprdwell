@@ -28,11 +28,10 @@ almost nothing. No polling.
 - **Readable names** from desktop entries, and Steam game names instead of
   `steam_app_<id>`
 - **Private browsing stays private**: private and incognito windows never
-  have their titles stored
+  have their titles stored, and you can turn titles off entirely
 - **Scriptable**: `hyprdwell summary --json` for status bars
 
-A per-app drill-down, categories and a config file are on the
-[roadmap](#roadmap).
+A per-app drill-down and categories are on the [roadmap](#roadmap).
 
 ## How it works
 
@@ -91,6 +90,30 @@ hl.window_rule({
 })
 ```
 
+## Configuration
+
+Optional, in `~/.config/hyprdwell/config.toml`. These are the defaults:
+
+```toml
+idle_timeout_secs = 180   # time without input before you count as away
+store_titles = true       # false: never store window titles
+```
+
+Restart the daemon to apply changes:
+
+```bash
+systemctl --user restart hyprdwelld
+```
+
+If there's a mistake in the file, the daemon doesn't start, so nothing is
+recorded with settings you didn't ask for. `systemctl --user status hyprdwelld`
+shows what's wrong.
+
+You never go idle while the focused window is fullscreen. Video in a normal
+window only keeps you active if the player asks Hyprland to stay awake (a
+Wayland idle inhibitor). mpv does; apps that ask over D-Bus instead, such as
+Jellyfin Desktop, don't.
+
 ## Data
 
 Everything is in one file, `~/.local/share/hyprdwell/hyprdwell.db` (under
@@ -99,15 +122,12 @@ it.
 
 For each stretch of focus it stores the app, the **window title**, the
 workspace, the monitor and the times. Titles can be revealing: they include
-page names, file names and chat names. Only windows with a private or
-incognito marker in their title are stored without one. The file is readable
+page names, file names and chat names. Windows with a private or incognito
+marker in their title are always stored without it. The file is readable
 only by your user, but it isn't encrypted.
 
-There's no configuration yet. You go idle after 3 minutes without input,
-unless the focused window is fullscreen. Video in a normal window only keeps
-you active if the player asks Hyprland to stay awake (a Wayland idle
-inhibitor). mpv does; apps that ask over D-Bus instead, such as Jellyfin
-Desktop, don't.
+Turning titles off affects new records only. To remove titles already stored,
+erase your history.
 
 ## Roadmap
 
@@ -117,8 +137,8 @@ Desktop, don't.
   per-app drill-down
 - [ ] **Correctness**: ~~idle detection, splitting at midnight and hour
   boundaries~~; exact suspend times via logind
-- [ ] **Polish**: config file (idle timeout, categories, privacy rules),
-  export, retention, AUR package
+- [ ] **Polish**: ~~config file~~; categories, privacy rules per app, export,
+  retention, AUR package
 
 Later: daily goals with notifications, a status-bar widget, and other
 compositors (sway and niri have similar event streams).

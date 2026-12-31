@@ -171,7 +171,7 @@ impl Writer {
         }
         Ok(Self {
             conn,
-            rows: VecDeque::with_capacity(RECENT_ROWS),
+            rows: VecDeque::new(),
             _lock: lock,
         })
     }
@@ -600,15 +600,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut writer = Writer::open(&tmp.path().join("hyprdwell.db")).unwrap();
         let count = i64::try_from(RECENT_ROWS).unwrap() + 2;
-        for i in 0..count {
-            let start = i * 1000;
-            writer
-                .apply(&[Op::Insert {
-                    key: Key(i.unsigned_abs()),
-                    interval: interval(start, start + 500, "kitty"),
-                }])
-                .unwrap();
-        }
+        let inserts: Vec<_> = (0..count)
+            .map(|i| Op::Insert {
+                key: Key(i.unsigned_abs()),
+                interval: interval(i * 1000, i * 1000 + 500, "kitty"),
+            })
+            .collect();
+        writer.apply(&inserts).unwrap();
         let extend = |key: i64| {
             [Op::Extend {
                 key: Key(key.unsigned_abs()),

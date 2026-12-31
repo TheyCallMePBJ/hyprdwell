@@ -39,7 +39,7 @@
 //! changes, so the recorder rewrites it: rows that started before the idle
 //! moment are trimmed back to it and continue as idle copies, rows that
 //! started after it are marked idle. To make that possible it remembers the
-//! last [`RECENT_ROWS`] rows it wrote. Idle time is still recorded, with
+//! rows of the last [`Config::memory_ms`]. Idle time is still recorded, with
 //! `idle` set, until [`Input::Active`].
 //!
 //! While the focused window is fullscreen ([`Input::Fullscreen`]) the user
@@ -65,9 +65,10 @@ use crate::privacy;
 /// How often the daemon should send [`Input::Heartbeat`].
 pub const HEARTBEAT_MS: i64 = 30_000;
 
-/// How many of its most recently inserted rows the recorder may still change.
-/// A database writer must be able to find at least this many by [`Key`].
-pub const RECENT_ROWS: usize = 32;
+/// How many of its most recently inserted rows the recorder may still change,
+/// whatever their age. A database writer must be able to find at least this
+/// many by [`Key`]. An hour of a new title every second fits.
+pub const RECENT_ROWS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -75,6 +76,10 @@ pub struct Config {
     pub settle_ms: i64,
     /// Longest silence between inputs that still counts as continuous.
     pub max_gap_ms: i64,
+    /// How far back idleness may be reported: at least the idle timeout.
+    pub memory_ms: i64,
+    /// Whether to record window titles.
+    pub store_titles: bool,
 }
 
 impl Default for Config {
@@ -82,6 +87,8 @@ impl Default for Config {
         Self {
             settle_ms: 500,
             max_gap_ms: 3 * HEARTBEAT_MS,
+            memory_ms: 10 * 60_000,
+            store_titles: true,
         }
     }
 }
@@ -90,7 +97,8 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Focus {
     pub class: String,
-    /// `None` when withheld for privacy (see [`crate::privacy`]).
+    /// `None` when withheld for privacy (see [`crate::privacy`]) or when
+    /// titles are turned off.
     pub title: Option<String>,
     /// `None` if the window's workspace was never reported.
     pub workspace: Option<String>,
@@ -180,10 +188,12 @@ struct Ended {
     end_ms: i64,
 }
 
-/// What the recorder has written: key allocation and a mirror of the last
-/// [`RECENT_ROWS`] rows as they are in the database.
+/// What the recorder has written: key allocation and a mirror of the recent
+/// rows as they are in the database.
 #[derive(Debug, Default)]
 struct Rows {
+    /// Rows that ended longer ago than this are forgotten.
+    memory_ms: i64,
     next_key: u64,
     recent: VecDeque<(Key, Interval)>,
 }
@@ -194,7 +204,7 @@ impl Rows {
     fn write(&mut self, segment: &mut Segment, end_ms: i64) -> Option<Op> {
         let focus = segment.focus.as_ref()?;
         if let Some(key) = segment.key {
-            if let Some((_, row)) = self.recent.iter_mut().find(|(k, _)| *k == key) {
+            if let Some((_, row)) = self.recent.iter_mut().rev().find(|(k, _)| *k == key) {
                 row.end_ms = end_ms;
             }
             return Some(Op::Extend { key, end_ms });
@@ -215,7 +225,13 @@ impl Rows {
     fn insert(&mut self, interval: Interval) -> (Key, Op) {
         let key = Key(self.next_key);
         self.next_key += 1;
-        if self.recent.len() == RECENT_ROWS {
+        let keep_from = interval.end_ms - self.memory_ms;
+        while self.recent.len() >= RECENT_ROWS
+            || self
+                .recent
+                .front()
+                .is_some_and(|(_, r)| r.end_ms < keep_from)
+        {
             self.recent.pop_front();
         }
         self.recent.push_back((key, interval.clone()));
@@ -258,7 +274,11 @@ impl Rows {
     }
 
     fn get(&self, key: Key) -> Option<&Interval> {
-        self.recent.iter().find(|(k, _)| *k == key).map(|(_, r)| r)
+        self.recent
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, r)| r)
     }
 }
 
@@ -302,7 +322,10 @@ impl Recorder {
             segment: None,
             last_ended: None,
             last_ms: None,
-            rows: Rows::default(),
+            rows: Rows {
+                memory_ms: config.memory_ms.max(config.max_gap_ms),
+                ..Rows::default()
+            },
         }
     }
 
@@ -464,7 +487,8 @@ impl Recorder {
         let window = self.windows.get(&self.focused?)?;
         Some(Focus {
             class: window.class.clone(),
-            title: (!privacy::is_private_title(&window.title)).then(|| window.title.clone()),
+            title: (self.config.store_titles && !privacy::is_private_title(&window.title))
+                .then(|| window.title.clone()),
             workspace: window.workspace.clone(),
             monitor: self.monitor.clone(),
         })
@@ -1357,6 +1381,60 @@ mod tests {
                 r#"10:00:00-10:02:00 kitty "tmux" @1"#,
                 r#"10:03:00-10:04:00 kitty "tmux" @1"#,
                 r#"10:04:00-10:10:00 kitty "tmux" @1 idle"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn idleness_reaches_back_over_any_number_of_title_changes() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        // A spinner in the terminal's title, long after the user left.
+        for i in 0..170 {
+            let at = format!("10:{:02}:{:02}", 5 + i / 60, i % 60);
+            h.ev(&at, &format!("activewindow>>kitty,{i}\nactivewindowv2>>a"));
+        }
+        h.idle("10:08", "10:05");
+        h.stop("10:09");
+        let rows = h.rows();
+        assert_eq!(rows[0], r#"10:00:00-10:05:00 kitty "tmux" @1"#);
+        assert_eq!(rows.len(), 171);
+        assert!(rows[1..].iter().all(|r| r.ends_with(" idle")), "{rows:#?}");
+    }
+
+    #[test]
+    fn old_rows_are_forgotten() {
+        let mut h = Harness::new();
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        for minute in 1..50 {
+            h.ev(
+                &format!("10:{minute}"),
+                &focus(if minute % 2 == 0 { A } else { B }),
+            );
+        }
+        // Ten minutes' worth, plus the open row's predecessor.
+        assert!(h.rec.rows.recent.len() <= 12, "{}", h.rec.rows.recent.len());
+    }
+
+    #[test]
+    fn without_titles_a_title_change_is_no_change() {
+        let mut h = Harness::new();
+        h.rec = Recorder::new(Config {
+            store_titles: false,
+            ..Config::default()
+        });
+        h.snap("10:00", snapshot(Some(A), "DP-4"));
+        h.ev(
+            "10:02",
+            "windowtitlev2>>a,vim\nactivewindow>>kitty,vim\nactivewindowv2>>a",
+        );
+        h.ev("10:05", &focus(B));
+        h.stop("10:06");
+        assert_eq!(
+            h.rows(),
+            [
+                "10:00:00-10:05:00 kitty <no title> @1",
+                "10:05:00-10:06:00 firefox <no title> @2",
             ]
         );
     }
